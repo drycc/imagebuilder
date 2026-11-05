@@ -4,13 +4,13 @@ FROM registry.drycc.cc/drycc/base:${CODENAME}
 ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \
   DRYCC_HOME_DIR=/home/drycc \
-  JQ_VERSION="1.7.1" \
-  YQ_VERSION="4.48.1" \
-  PODMAN_VERSION="5.7.0" \
-  RCLONE_VERSION="1.71.2" \
-  CADDY_VERSION="2.10.2" \
-  PACK_VERSION="0.38.2" \
-  GOSU_VERSION="1.19"
+  JQ_VERSION="1.8.2" \
+  YQ_VERSION="4.54.1" \
+  PODMAN_VERSION="6.1.4" \
+  RCLONE_VERSION="1.75.2" \
+  CADDY_VERSION="2.11.8" \
+  PACK_VERSION="0.40.10" \
+  GOSU_VERSION="1.20"
 
 RUN groupadd drycc --gid ${DRYCC_GID} \
   && useradd drycc -u ${DRYCC_UID} -g ${DRYCC_GID} -s /bin/bash -m -d ${DRYCC_HOME_DIR}
