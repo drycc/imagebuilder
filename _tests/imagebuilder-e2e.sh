@@ -41,7 +41,10 @@ CORE_SCENARIOS=(
   container-build-failure
   chart-config
 )
-EXTENDED_SCENARIOS=()
+EXTENDED_SCENARIOS=(
+  buildpack-build
+  buildpack-clear-cache
+)
 
 # ---------------------------------------------------------------------------
 # Scenarios
@@ -190,7 +193,15 @@ scenario_chart_config() {
   new_e2e_scenario chart-config
   local rendered="$E2E_TMP/chart-rendered.yaml"
   command -v helm > /dev/null 2>&1 || fail "helm is required for chart-config"
-  helm template "$REPO_ROOT/charts/imagebuilder" > "$rendered"
+  # Render with the e2e registry marked insecure: the chart's default
+  # registries.conf points at the production HTTPS registry, which the inner
+  # podman cannot use to pull the e2e busybox base. The value override keeps
+  # the pipeline real (helm -> ConfigMap -> /etc/imagebuilder -> build).
+  local registries_value
+  registries_value=$(printf 'unqualified-search-registries = ["%s"]\n\n[[registry]]\nprefix = "%s"\nlocation = "%s"\ninsecure = true\n' \
+    "$REG_HOST" "$REG_HOST" "$REG_HOST")
+  helm template "$REPO_ROOT/charts/imagebuilder" \
+    --set-string containerRegistries="$registries_value" > "$rendered"
   extract_chart_config "$rendered" buildpacks > "$E2E_ETC/buildpacks"
   extract_chart_config "$rendered" "auths.json" > "$E2E_ETC/auths.json"
   extract_chart_config "$rendered" "registries.conf" > "$E2E_ETC/registries.conf"
@@ -211,6 +222,123 @@ EOF
   assert_files_equal "$E2E_ETC/registries.conf" \
     "$E2E_HOME/.config/containers/registries.conf" "chart-rendered registries.conf consumed"
   assert_manifest "$REG_HOST" drycc/e2e-chart "$VERSION"
+}
+
+# ---------------------------------------------------------------------------
+# Extended: buildpack scenarios with a minimal local CNB builder
+# ---------------------------------------------------------------------------
+
+# make_builder: builds and pushes the minimal CNB fixture stack+builder into
+# the local registry. The recipe was validated end-to-end (pack builder
+# create + pack build --publish) against the real pack CLI:
+#   - stack build image needs CNB_USER_ID/GROUP_ID envs AND `USER <uid>`
+#     (the lifecycle's detector refuses to run as root)
+#   - buildpack API 0.12 (lifecycle 0.21 supports up to 0.12)
+#   - builder.toml order groups use `id`, not `buildpack`
+#   - launch.toml processes.command is an ARRAY in lifecycle 0.21
+# pack itself runs in a container from the production image, driving the
+# HOST podman socket (works rootless and rootful; the socket path is
+# detected via podman info).
+make_builder() {
+  local cnb="$E2E_TMP/cnb" pack_socket
+  mkdir -p "$cnb/cnb"
+  # builder.toml references the buildpack via uri "cnb" (relative to the
+  # config), so the fixture must live at $cnb/cnb exactly as validated
+  cp -a "$SCRIPT_DIR/fixtures/cnb/." "$cnb/cnb/"
+
+  cat > "$cnb/stack-build.Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+ENV CNB_STACK_ID=drycc.e2e
+LABEL io.buildpacks.stack.id=drycc.e2e
+ENV CNB_USER_ID=1000 CNB_GROUP_ID=1000
+RUN mkdir -p /cnb && chown 1000:1000 /cnb
+USER 1000
+EOF
+  cat > "$cnb/stack-run.Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+ENV CNB_STACK_ID=drycc.e2e
+LABEL io.buildpacks.stack.id=drycc.e2e
+ENV CNB_USER_ID=1000 CNB_GROUP_ID=1000
+RUN mkdir -p /cnb
+EOF
+  podman build -q -t "${REG_HOST}/drycc/e2e-stack-build:1" \
+    -f "$cnb/stack-build.Dockerfile" "$cnb" > /dev/null \
+    || fail "stack build image failed"
+  podman build -q -t "${REG_HOST}/drycc/e2e-stack-run:1" \
+    -f "$cnb/stack-run.Dockerfile" "$cnb" > /dev/null \
+    || fail "stack run image failed"
+  podman push -q --tls-verify=false "${REG_HOST}/drycc/e2e-stack-build:1" > /dev/null \
+    || fail "stack build image push failed"
+  podman push -q --tls-verify=false "${REG_HOST}/drycc/e2e-stack-run:1" > /dev/null \
+    || fail "stack run image push failed"
+
+  cat > "$cnb/builder.toml" <<EOF
+[[buildpacks]]
+id = "drycc/noop"
+version = "0.0.1"
+uri = "cnb"
+
+[[order]]
+[[order.group]]
+id = "drycc/noop"
+version = "0.0.1"
+
+[stack]
+id = "drycc.e2e"
+build-image = "${REG_HOST}/drycc/e2e-stack-build:1"
+run-image = "${REG_HOST}/drycc/e2e-stack-run:1"
+EOF
+
+  pack_socket=$(podman info -f '{{.Host.RemoteSocket.Path}}')
+  podman run --rm --network host \
+    -v "$pack_socket:/var/run/docker.sock" \
+    -v "$cnb:/ctx" -w /ctx \
+    --entrypoint /opt/drycc/pack/bin/pack "$IMAGE" \
+    builder create "${REG_HOST}/drycc/e2e-builder:1" \
+    --config /ctx/builder.toml --pull-policy if-not-present \
+    > "$E2E_TMP/pack-builder-create.log" 2>&1 \
+    || { cat "$E2E_TMP/pack-builder-create.log" >&2; fail "pack builder create failed"; }
+  podman push -q --tls-verify=false "${REG_HOST}/drycc/e2e-builder:1" > /dev/null \
+    || fail "builder image push failed"
+  log "minimal CNB builder ready: ${REG_HOST}/drycc/e2e-builder:1"
+}
+
+scenario_buildpack_build() {
+  new_e2e_scenario buildpack-build
+  prepare_etc
+  printf '%s\n' "${REG_HOST}/drycc/e2e-builder:1" > "$E2E_ETC/buildpacks"
+  echo "e2e buildpack app" > "$E2E_WS/app.txt"
+  run_imagebuilder \
+    "DRYCC_STACK=buildpack" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_not_contains "Process podman failed" "$E2E_OUT" "inner podman service started"
+  assert_contains "e2e noop buildpack ran" "$E2E_OUT" "the fixture buildpack executed"
+  assert_manifest "$REG_HOST" drycc/e2e-app-pack "$VERSION"
+  assert_manifest "$REG_HOST" drycc/e2e-app-pack latest
+  assert_manifest "$REG_HOST" drycc/e2e-app-pack cache
+}
+
+scenario_buildpack_clear_cache() {
+  new_e2e_scenario buildpack-clear-cache
+  prepare_etc
+  printf '%s\n' "${REG_HOST}/drycc/e2e-builder:1" > "$E2E_ETC/buildpacks"
+  echo "e2e buildpack app" > "$E2E_WS/app.txt"
+  touch "$E2E_WS/.clear-cache"
+  run_imagebuilder \
+    "DRYCC_STACK=buildpack" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-cc:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_contains "--clear-cache" "$E2E_OUT" "clear-cache flag reached pack"
+  assert_manifest "$REG_HOST" drycc/e2e-app-pack-cc "$VERSION"
 }
 
 # ---------------------------------------------------------------------------
@@ -311,6 +439,12 @@ main() {
   log "rootful capability check passed"
   start_local_registry
   start_s3_fixture
+  # buildpack scenarios need the minimal CNB builder fixture
+  case " ${scenarios[*]} " in
+    *" buildpack-"*)
+      make_builder
+      ;;
+  esac
 
   local scenario
   FAILED=0

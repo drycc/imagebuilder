@@ -628,10 +628,19 @@ new_e2e_scenario() {
 }
 
 # prepare_etc: writes the standard /etc/imagebuilder fixture content for the
-# current scenario (buildpacks, registries.conf, auths.json).
+# current scenario (buildpacks, registries.conf, auths.json). The e2e
+# registry is plain HTTP, so registries.conf marks it insecure — the inner
+# podman pulls (busybox base, CNB builder) and the login/push path depend
+# on it.
 prepare_etc() {
   printf 'registry.drycc.cc/drycc/buildpacks:trixie\n' > "$E2E_ETC/buildpacks"
-  printf 'unqualified-search-registries = ["%s"]\n' "$REG_HOST" > "$E2E_ETC/registries.conf"
+  {
+    printf 'unqualified-search-registries = ["%s"]\n' "$REG_HOST"
+    printf '\n[[registry]]\n'
+    printf 'prefix = "%s"\n' "$REG_HOST"
+    printf 'location = "%s"\n' "$REG_HOST"
+    printf 'insecure = true\n'
+  } > "$E2E_ETC/registries.conf"
   printf '{\n    "auths": {\n        "%s": {\n            "auth": "ZWUyZS11c2VyOmUyZS1wYXNz"\n        }\n    }\n}\n' \
     "$REG_HOST" > "$E2E_ETC/auths.json"
 }

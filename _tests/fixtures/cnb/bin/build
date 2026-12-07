@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+layers="$1"
+mkdir -p "$layers/launch"
+cat > "$layers/launch.toml" <<TOML
+[[processes]]
+type = "web"
+command = ["/bin/true"]
+TOML
+echo "e2e noop buildpack ran" >&2

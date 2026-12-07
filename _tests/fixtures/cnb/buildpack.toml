@@ -1,0 +1,9 @@
+api = "0.12"
+
+[buildpack]
+id = "drycc/noop"
+version = "0.0.1"
+name = "e2e noop buildpack"
+
+[[stacks]]
+id = "drycc.e2e"
