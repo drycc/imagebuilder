@@ -2,6 +2,8 @@
 
 set -e
 
+: "${DRYCC_UID:?DRYCC_UID env required}"
+: "${DRYCC_GID:?DRYCC_GID env required}"
 mount --make-rshared /
 chown "${DRYCC_UID}":"${DRYCC_GID}" -R /workspace
 exec gosu "${DRYCC_UID}" "$@"

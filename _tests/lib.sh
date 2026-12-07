@@ -343,9 +343,17 @@ EOF
   local pkill_double="$DOUBLES/pkill"
   cat > "$pkill_double" <<'EOF'
 #!/usr/bin/env bash
+# Mirrors REAL pkill semantics: 0 when a matching process exists, 1 when
+# none does (the L1 double used to always exit 0, which hid the build
+# script's EXIT-trap bug: `pkill -15 caddy` with no caddy running returns 1,
+# and under set -e that overwrites a successful build's exit code).
 state=${DOUBLES_STATE:-/dev/null}
+name=${*: -1}
 printf '%s\n' "$*" >> "$state/calls-pkill.log"
-exit 0
+if [ -f "$state/proc-$name" ]; then
+  exit 0
+fi
+exit 1
 EOF
   chmod 0755 "$pkill_double"
 

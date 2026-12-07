@@ -1,5 +1,5 @@
 ptype: web
 build:
-  docker: dockerfiles/web
+  docker: dockerfiles/web/Dockerfile
   arg:
     PTYPE_ARG: "1"

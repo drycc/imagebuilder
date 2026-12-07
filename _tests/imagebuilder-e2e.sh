@@ -27,8 +27,11 @@ source "$SCRIPT_DIR/lib.sh"
 PROFILE=${PROFILE:-core}
 E2E_ONLY=${E2E_ONLY:-}
 E2E_KEEP=${E2E_KEEP:-0}
-DEV_REGISTRY=${DEV_REGISTRY:-registry.drycc.cc}
-CODENAME=${CODENAME:-trixie}
+# CODENAME and DEV_REGISTRY are injected by Woodpecker from secrets; they
+# must be provided — a silent default would build from the wrong base image
+# or registry and report a misleading result.
+: "${CODENAME:?CODENAME env required (woodpecker secret: codename)}"
+: "${DEV_REGISTRY:?DEV_REGISTRY env required (woodpecker secret: dev_registry)}"
 VERSION=${VERSION:-git-$(git -C "$REPO_ROOT" rev-parse --short HEAD 2> /dev/null || echo local)}
 IMAGE="$DEV_REGISTRY/drycc/imagebuilder:$VERSION"
 export DEV_REGISTRY CODENAME VERSION
@@ -36,7 +39,7 @@ export DEV_REGISTRY CODENAME VERSION
 CORE_SCENARIOS=(
   container-build-offcluster
   container-build-oncluster
-  container-multi-ptype
+  container-multiptype
   tar-fetch-build
   container-build-failure
   chart-config
@@ -93,18 +96,18 @@ EOF
 }
 
 scenario_container_multiptype() {
-  new_e2e_scenario container-multi-ptype
+  new_e2e_scenario container-multiptype
   prepare_etc
   mkdir -p "$E2E_WS/.drycc" "$E2E_WS/dockerfiles/web" "$E2E_WS/dockerfiles/worker"
   cat > "$E2E_WS/.drycc/web.yaml" <<EOF
 ptype: web
 build:
-  docker: dockerfiles/web
+  docker: dockerfiles/web/Dockerfile
 EOF
   cat > "$E2E_WS/.drycc/worker.yaml" <<EOF
 ptype: worker
 build:
-  docker: dockerfiles/worker
+  docker: dockerfiles/worker/Dockerfile
 EOF
   cat > "$E2E_WS/dockerfiles/web/Dockerfile" <<EOF
 FROM ${REG_HOST}/library/busybox:latest
@@ -122,16 +125,25 @@ EOF
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
     "IMAGE_NAME=${REG_HOST}/drycc/e2e-app:${VERSION}"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  # the build script appends the ptype suffix to IMAGE_NAME's TAG
+  # (${IMAGE_NAME}-worker), not to the repository name
   assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
-  assert_manifest "$REG_HOST" drycc/e2e-app-worker "$VERSION"
+  assert_manifest "$REG_HOST" drycc/e2e-app "${VERSION}-worker"
 }
 
 scenario_tar_fetch_build() {
   new_e2e_scenario tar-fetch-build
   prepare_etc
-  # seed the fixture tgz into the s3 fixture bucket "apps"
-  mkdir -p "$E2E_TMP/s3/apps"
-  tar -C "$SCRIPT_DIR/fixtures/apps/tarball-src" -czf "$E2E_TMP/s3/apps/app.tgz" .
+  # Build the fixture tgz at runtime: the inner build pulls the base image
+  # from the REAL e2e registry, so a static fixture Dockerfile (L1's
+  # registry.example.com placeholder) would not resolve on a real agent
+  # (CI-694: "lookup registry.example.com: no such host").
+  local tar_src="$E2E_TMP/tar-src"
+  mkdir -p "$E2E_TMP/s3/apps" "$tar_src"
+  echo "e2e buildpack app marker" > "$tar_src/app-marker.txt"
+  printf 'FROM %s/library/busybox:latest\nRUN touch /ok\n' "$REG_HOST" \
+    > "$tar_src/Dockerfile"
+  tar -C "$tar_src" -czf "$E2E_TMP/s3/apps/app.tgz" .
   run_imagebuilder \
     "DRYCC_STACK=container" \
     "DRYCC_REGISTRY_LOCATION=off-cluster" \
@@ -368,6 +380,16 @@ cleanup() {
 
 run_scenario() {
   local name=$1 status
+  # Guard the dash-to-underscore name mapping (CI-694/695 bit twice):
+  # `scenario_${name//-/_}` must resolve to a defined function, and the
+  # scenario must call new_e2e_scenario with the EXACT same name so
+  # $E2E_TMP/<name>/run.out matches the failure-reporting path.
+  if ! declare -f "scenario_${name//-/_}" > /dev/null; then
+    printf 'FAIL %s: no function scenario_%s (name/spacing mismatch?)\n' \
+      "$name" "${name//-/_}" >&2
+    FAILED=$((FAILED + 1))
+    return 0
+  fi
   status=0
   set +e
   (
@@ -384,6 +406,15 @@ run_scenario() {
   warn "scenario $name failed (exit $status); retrying once"
   printf 'FAIL %s (exit %s) — first attempt\n' "$name" "$status" >&2
   cat "$E2E_TMP/${name}.harness.out" >&2
+  # print the container output NOW: the retry's new_e2e_scenario wipes the
+  # scenario directory (rm -rf), so waiting would lose this evidence.
+  # Use the deterministic path — E2E_OUT is set inside the scenario subshell
+  # and is NOT visible to the parent (nounset would abort the whole suite;
+  # this was CI pipeline 693's "E2E_OUT: unbound variable").
+  if [ -f "$E2E_TMP/${name}/run.out" ]; then
+    printf '=== %s run.out (first attempt) ===\n' "$name" >&2
+    tail -n 40 "$E2E_TMP/${name}/run.out" >&2
+  fi
   status=0
   set +e
   (
@@ -398,7 +429,10 @@ run_scenario() {
   fi
   printf 'FAIL %s (exit %s) — retry also failed\n' "$name" "$status" >&2
   cat "$E2E_TMP/${name}.harness-retry.out" >&2
-  cat "$E2E_OUT" >&2 2> /dev/null || true
+  if [ -f "$E2E_TMP/${name}/run.out" ]; then
+    printf '=== %s run.out (retry) ===\n' "$name" >&2
+    tail -n 40 "$E2E_TMP/${name}/run.out" >&2
+  fi
   FAILED=$((FAILED + 1))
 }
 
@@ -411,6 +445,47 @@ build_image() {
   DRYCC_REGISTRY="$DEV_REGISTRY" VERSION="$VERSION" \
     make -C "$REPO_ROOT" podman-build > "$E2E_TMP/image-build.log" 2>&1 \
     || { cat "$E2E_TMP/image-build.log" >&2; fail "production image build failed"; }
+}
+
+# run_self_check: proves the failure-reporting path works without crashing.
+# Regression guard for the CI-693 bug: run_scenario's failure path read
+# E2E_OUT (set only inside the scenario subshell) and nounset aborted the
+# whole suite, hiding the actual container error.
+run_self_check() {
+  local rc=0 name fn
+  # every registered scenario must resolve to a defined function whose
+  # internal new_e2e_scenario call matches the registered name (CI-694: a
+  # name-mapping mismatch reported exit 127; CI-695: a stale internal name
+  # misdirected run.out so the failure output was never printed)
+  for name in "${CORE_SCENARIOS[@]}" "${EXTENDED_SCENARIOS[@]}"; do
+    fn="scenario_${name//-/_}"
+    if ! declare -f "$fn" > /dev/null; then
+      fail "self-check: scenario $name has no function $fn"
+    fi
+    if ! declare -f "$fn" | grep -Fq "new_e2e_scenario $name"; then
+      fail "self-check: $fn does not call 'new_e2e_scenario $name' (run.out path mismatch)"
+    fi
+  done
+  FAILED=0
+  scenario_selfcheck_simfail() {
+    new_e2e_scenario selfcheck-simfail
+    E2E_RC=1
+    printf 'simulated inner container output\n' > "$E2E_OUT"
+    assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  }
+  unset E2E_OUT || true
+  set +e
+  (
+    set -Eeuo pipefail
+    run_scenario selfcheck-simfail
+  ) > "$E2E_TMP/self-check.out" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] || ! grep -Fq "simulated inner container output" "$E2E_TMP/self-check.out"; then
+    cat "$E2E_TMP/self-check.out" >&2
+    fail "self-check: the failure path must survive and print the container output (exit $rc)"
+  fi
+  log "self-check PASS: failure path survives and prints the container output"
 }
 
 main() {
@@ -431,6 +506,10 @@ main() {
         scenarios=("$2")
         only_arg=1
         shift
+        ;;
+      --self-check)
+        run_self_check
+        return $?
         ;;
       *)
         fail "unknown option: $1"

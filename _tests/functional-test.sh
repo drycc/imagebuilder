@@ -27,6 +27,7 @@ fi
 SCENARIOS=(
   prebuild-drops-privileges
   prebuild-mount-rshared
+  prebuild-requires-drycc-uid
   build-container-default
   build-container-failure
   build-container-skip-existing
@@ -68,6 +69,36 @@ scenario_prebuild_mount_rshared() {
   new_scenario_env prebuild-mount-rshared
   run_prebuild true
   assert_eq 0 "$BUILD_RC" "prebuild exit code after rshared mount"
+}
+
+scenario_prebuild_requires_drycc_uid() {
+  # The env guards fire before the mount, so this scenario needs no
+  # privilege and never SKIPs. bash aborts at the FIRST failing guard, so
+  # each guard is exercised with the other variable set.
+  new_scenario_env prebuild-requires-drycc-uid
+  local out="$E2E_TMP/$SCEN.out"
+  BUILD_RC=0
+  set +e
+  (
+    cd "$WORKSPACE"
+    exec env -u DRYCC_UID DRYCC_GID=1001 /imagebuilder/prebuild true
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
+  assert_not_zero "$BUILD_RC" "missing DRYCC_UID must fail prebuild"
+  assert_contains "DRYCC_UID env required" "$out" "explicit error message"
+
+  local out2="$E2E_TMP/${SCEN}-gid.out"
+  BUILD_RC=0
+  set +e
+  (
+    cd "$WORKSPACE"
+    exec env -u DRYCC_GID DRYCC_UID=1001 /imagebuilder/prebuild true
+  ) > "$out2" 2>&1
+  BUILD_RC=$?
+  set -e
+  assert_not_zero "$BUILD_RC" "missing DRYCC_GID must fail prebuild"
+  assert_contains "DRYCC_GID env required" "$out2" "explicit error message"
 }
 
 scenario_build_container_default() {
@@ -179,10 +210,10 @@ scenario_build_container_multiptype() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains podman \
-    "build . -f dockerfiles/web --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg PTYPE_ARG=1" \
+    "build . -f dockerfiles/web/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg PTYPE_ARG=1" \
     "web ptype build with its build args"
   assert_call_contains podman \
-    "build . -f dockerfiles/worker --tag registry.example.com:5000/drycc/testapp:git-abc123-worker --network host" \
+    "build . -f dockerfiles/worker/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123-worker --network host" \
     "worker ptype build"
   assert_call_count podman "build ." 2 "exactly two ptype builds"
   assert_contains "PTYPE_ARG=1" /home/drycc/.config/build-arg-web "ptype build-arg file"
@@ -195,7 +226,7 @@ scenario_build_container_dockerfile_key() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains podman \
-    "build . -f dockerfiles/custom --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host" \
+    "build . -f dockerfiles/custom/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host" \
     "build.docker key selects the dockerfile"
 }
 
@@ -300,11 +331,9 @@ scenario_caddy_start_failure() {
 }
 
 scenario_debug_log_level() {
-  # Characterization of CURRENT behavior: the quiet-mode `> /dev/null` is
-  # appended to caddy_command as a STRING, and variable expansion does not
-  # re-parse it as a redirect — real caddy tolerates the stray arguments, so
-  # caddy output reaches the build log in BOTH modes (product bug, ledged:
-  # log noise only). The modes DO differ in the recorded argv.
+  # DRYCC_DEBUG=1 keeps caddy output visible; quiet mode redirects it to
+  # /dev/null (the redirect is applied by the build script itself, NOT
+  # passed to caddy as literal argv — that was a bug, now guarded here).
   local round mode
   for round in 1 2 3; do
     for mode in debug quiet; do
@@ -322,19 +351,20 @@ scenario_debug_log_level() {
       fi
       run_build "${overrides[@]}"
       assert_eq 0 "$BUILD_RC" "build exit code ($mode round $round)"
-      # the marker appears once the double has printed its line
+      # the marker appears once the double has printed its line (its stdout
+      # may be redirected, the marker file still lands)
       if ! wait_for 5 test -f "$STATE/caddy-printed"; then
         fail "caddy double never reported printing ($mode round $round)"
       fi
-      assert_contains "caddy double listening" "$E2E_TMP/$SCEN.out" \
-        "caddy output reaches the build log ($mode round $round; quiet-mode redirect is inert)"
       if [ "$mode" = "debug" ]; then
-        assert_call_not_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000 > /dev/null" \
-          "debug mode appends no redirect args (round $round)"
+        assert_contains "caddy double listening" "$E2E_TMP/$SCEN.out" \
+          "caddy output visible in debug mode (round $round)"
       else
-        assert_call_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000 > /dev/null" \
-          "quiet mode passes the inert redirect as literal args (round $round)"
+        assert_not_contains "caddy double listening" "$E2E_TMP/$SCEN.out" \
+          "caddy output suppressed in quiet mode (round $round)"
       fi
+      assert_call_not_contains caddy "/dev/null" \
+        "redirect must not leak into caddy argv (round $round)"
     done
   done
 }

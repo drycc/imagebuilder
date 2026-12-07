@@ -35,12 +35,13 @@ FAIL): `mount --make-rshared /` cannot succeed there, and a missing
 capability must not redden the PR gate. On this suite's reference runner the
 mount works and both scenarios run for real.
 
-## L1 scenarios (23)
+## L1 scenarios (24)
 
 | Group | Scenario | Asserts |
 |---|---|---|
 | prebuild | `prebuild-drops-privileges` | prebuild drops to uid/gid 1001 via gosu |
 | prebuild | `prebuild-mount-rshared` | `mount --make-rshared /` succeeds |
+| prebuild | `prebuild-requires-drycc-uid` | missing `DRYCC_UID`/`DRYCC_GID` → loud fail-fast (env guards run before the mount, so no privilege needed) |
 | container | `build-container-default` | call order version→service→login→build→push; argv of each; reexec retry visible |
 | container | `build-container-failure` | build rc≠0 propagates; no push |
 | container | `build-container-skip-existing` | `images -q` non-empty → no build |
@@ -56,7 +57,7 @@ mount works and both scenarios run for real.
 | registry | `registry-oncluster-proxy` | caddy `reverse-proxy --from :P --to HOST`; login/push through proxy |
 | registry | `registry-proxy-required` | missing `DRYCC_REGISTRY_PROXY_HOST` → immediate error, no login |
 | registry | `caddy-start-failure` | caddy down → "Process caddy failed", no login |
-| logging | `debug-log-level` | DRYCC_DEBUG switches log level; both modes' caddy argv recorded (3 rounds for stability) |
+| logging | `debug-log-level` | DRYCC_DEBUG keeps caddy output visible; quiet mode suppresses it (redirect applied by the script, never leaked into caddy argv); 3 rounds for stability |
 | buildpack | `pack-builder-config` | default builder from `/etc/imagebuilder/buildpacks`; `.pack-builder` overrides |
 | buildpack | `buildpack-command` | full pack argv incl. `--publish`, `:cache`, `:latest`, `DRYCC_APP`, `DOCKER_HOST`, env-file content, `PACK_VOLUME_KEY` |
 | buildpack | `buildpack-clear-cache` | `.clear-cache` → `--clear-cache` appended last |
@@ -87,7 +88,7 @@ mount works and both scenarios run for real.
   destination path.
 
 The `sleep` double sleeps 0.2 s regardless of its argument (kills the
-waiting_process delays); the `pkill` double only logs. The caddy double
+waiting_process delays); the `pkill` double mirrors real pkill (exit 0 on match, 1 on no match — this is what exposed the build script EXIT-trap bug). The caddy double
 prints `caddy double listening`, writes `proc-caddy` + `caddy-printed`
 markers, then sleeps 30 s.
 
@@ -100,9 +101,6 @@ markers, then sleeps 30 s.
   conditional context disables errexit inside the subshell and failed
   assertions pass silently. Use the `set +e; ( ... ); status=$?; set -e`
   form (see the comment in `functional-test.sh`).
-- The quiet-mode caddy `> /dev/null` in the build script is inert (variable
-  expansion never re-parses it as a redirect); `debug-log-level`
-  characterizes this instead of asserting the intended behavior.
 
 ## Failure artifacts
 
@@ -130,7 +128,7 @@ skip: a green run must mean the real builds happened.
 ### L2 scenarios
 
 Core: `container-build-offcluster`, `container-build-oncluster` (real caddy
-proxy), `container-multi-ptype`, `tar-fetch-build` (real rclone S3 fetch →
+proxy), `container-multiptype`, `tar-fetch-build` (real rclone S3 fetch →
 real build), `container-build-failure` (broken Dockerfile → no manifest),
 `chart-config` (`helm template`-rendered ConfigMap consumed by a real run).
 
@@ -147,8 +145,8 @@ production image.
 | `PROFILE` | `core` | `core` or `extended` |
 | `E2E_ONLY` | unset | Run one scenario |
 | `E2E_KEEP` | `0` | Keep the registry and artifacts |
-| `DEV_REGISTRY` | `registry.drycc.cc` | Registry prefix for the built image |
-| `CODENAME` | `trixie` | Base image codename |
+| `DEV_REGISTRY` | **required** | Registry prefix for the built image (Woodpecker secret: `dev_registry`; no fallback — the suite fails fast when unset) |
+| `CODENAME` | **required** | Base image codename (Woodpecker secret: `codename`; no fallback — the suite fails fast when unset) |
 | `VERSION` | `git-<short SHA>` | Production image tag |
 
 ### Runner requirements
@@ -176,7 +174,7 @@ the same script path:
 | Double (L1) | Real CLI (L2) |
 |---|---|
 | podman login (both branches) | `container-build-offcluster`, `container-build-oncluster` |
-| podman build/push | `container-build-offcluster`, `container-multi-ptype`, `container-build-failure` |
+| podman build/push | `container-build-offcluster`, `container-multiptype`, `container-build-failure` |
 | podman images -q | `container-build-failure` (absence asserted) |
 | caddy reverse-proxy | `container-build-oncluster` (real caddy in-image) |
 | rclone config/lsd/copyto | `tar-fetch-build` (real rclone S3 fetch) |
@@ -184,14 +182,22 @@ the same script path:
 | ps -C / pkill / sleep | exercised implicitly by every L2 scenario |
 | get_object script | `tar-fetch-extract` (L1, real script) + `tar-fetch-build` (L2, real S3) |
 
-### Product observations surfaced by the suite (not fixed here)
+### Product observations surfaced by the suite
 
-- `prebuild` silently proceeds as root when `DRYCC_UID` is unset (gosu ""
-  falls through); the k8s Job always sets it.
-- `build:126-128`: the quiet-mode `> /dev/null` appended to `caddy_command`
-  is a string, never re-parsed as a redirect — caddy output reaches the
-  build log in quiet mode too (real caddy tolerates the stray args, so it
-  is log noise only).
-- `PACK_VOLUME_KEY` (build:195) is genuinely required: real pack warns
+- `prebuild` used to silently proceed as root when `DRYCC_UID` was unset
+  (gosu "" falls through); **fixed** — prebuild now fails fast with
+  `DRYCC_UID env required` (guarded by `prebuild-requires-drycc-uid`).
+- `build`: the quiet-mode `> /dev/null` used to be appended to
+  `caddy_command` as a string (never re-parsed as a redirect, so caddy
+  output leaked and real caddy received stray `>` `/dev/null` argv);
+  **fixed** — the command is now an array with a real redirect (guarded by
+  `debug-log-level`, which asserts quiet-mode suppression and no argv leak).
+- `build`: the EXIT trap ran `pkill -15 caddy` / `pkill -15 podman` bare;
+  with no caddy running (every off-cluster build) pkill returns 1 and,
+  under `set -e`, **overwrote the exit code of a fully successful build**
+  — observed on CI (694): image built and pushed, Job still exit 1;
+  **fixed** with `|| true` (surfaced by making the L1 pkill double mirror
+  real pkill semantics).
+- `PACK_VOLUME_KEY` (build) is genuinely required: real pack warns
   "PACK_VOLUME_KEY is unset" and loses its volume cache without it.
 
