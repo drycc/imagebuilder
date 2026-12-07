@@ -38,6 +38,10 @@ SCENARIOS=(
   get-object-success
   get-object-waits-for-storage
   tar-fetch-extract
+  registry-oncluster-proxy
+  registry-proxy-required
+  caddy-start-failure
+  debug-log-level
 )
 
 scenario_prebuild_drops_privileges() {
@@ -238,6 +242,93 @@ scenario_tar_fetch_extract() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_not_contains rclone "copyto" "no fetch without TAR_PATH"
+}
+
+scenario_registry_oncluster_proxy() {
+  new_scenario_env registry-oncluster-proxy
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build \
+    "DRYCC_REGISTRY_LOCATION=on-cluster" \
+    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
+    "DRYCC_REGISTRY_HOST=registry.internal:5000" \
+    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000" \
+    "caddy proxies to the real registry"
+  assert_call_contains podman \
+    "login --username e2e-user --password e2e-pass 127.0.0.1:5555 --tls-verify=false" \
+    "login through the proxy"
+  assert_call_contains podman \
+    "push 127.0.0.1:5555/drycc/testapp:git-abc123 --tls-verify=false" \
+    "push through the proxy image name"
+}
+
+scenario_registry_proxy_required() {
+  new_scenario_env registry-proxy-required
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build "DRYCC_REGISTRY_LOCATION=on-cluster"
+  assert_not_zero "$BUILD_RC" "missing proxy host fails the build"
+  assert_contains "DRYCC_REGISTRY_PROXY_HOST env required" "$E2E_TMP/$SCEN.out" \
+    "explicit error message"
+  assert_call_not_contains podman "login " "no login without proxy host"
+  assert_call_not_contains caddy "reverse-proxy" "no caddy without proxy host"
+}
+
+scenario_caddy_start_failure() {
+  new_scenario_env caddy-start-failure
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  echo 1 > "$STATE/rc-caddy"
+  run_build \
+    "DRYCC_REGISTRY_LOCATION=on-cluster" \
+    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
+    "DRYCC_REGISTRY_HOST=registry.internal:5000" \
+    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
+  assert_not_zero "$BUILD_RC" "caddy failure fails the build"
+  assert_contains "Process caddy failed" "$E2E_TMP/$SCEN.out" "failure message"
+  assert_call_not_contains podman "login " "no login when caddy failed"
+}
+
+scenario_debug_log_level() {
+  # Characterization of CURRENT behavior: the quiet-mode `> /dev/null` is
+  # appended to caddy_command as a STRING, and variable expansion does not
+  # re-parse it as a redirect — real caddy tolerates the stray arguments, so
+  # caddy output reaches the build log in BOTH modes (product bug, ledged:
+  # log noise only). The modes DO differ in the recorded argv.
+  local round mode
+  for round in 1 2 3; do
+    for mode in debug quiet; do
+      new_scenario_env "debug-log-level-$mode-$round"
+      copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+      install_doubles
+      local overrides=(
+        "DRYCC_REGISTRY_LOCATION=on-cluster"
+        "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555"
+        "DRYCC_REGISTRY_HOST=registry.internal:5000"
+        "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
+      )
+      if [ "$mode" = "debug" ]; then
+        overrides+=("DRYCC_DEBUG=1")
+      fi
+      run_build "${overrides[@]}"
+      assert_eq 0 "$BUILD_RC" "build exit code ($mode round $round)"
+      # the marker appears once the double has printed its line
+      if ! wait_for 5 test -f "$STATE/caddy-printed"; then
+        fail "caddy double never reported printing ($mode round $round)"
+      fi
+      assert_contains "caddy double listening" "$E2E_TMP/$SCEN.out" \
+        "caddy output reaches the build log ($mode round $round; quiet-mode redirect is inert)"
+      if [ "$mode" = "debug" ]; then
+        assert_call_not_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000 > /dev/null" \
+          "debug mode appends no redirect args (round $round)"
+      else
+        assert_call_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000 > /dev/null" \
+          "quiet mode passes the inert redirect as literal args (round $round)"
+      fi
+    done
+  done
 }
 
 # ---------------------------------------------------------------------------

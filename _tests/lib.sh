@@ -388,6 +388,28 @@ esac
 exit 0
 EOF
   chmod 0755 "$rclone_double"
+
+  local caddy_double="$DOUBLES/caddy"
+  cat > "$caddy_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-caddy.log"
+printf '%s\n' "$@" >> "$state/calls-caddy.log.detail"
+
+if [ "$1" = "reverse-proxy" ]; then
+  if [ -f "$state/rc-caddy" ]; then
+    exit "$(cat "$state/rc-caddy")"
+  fi
+  # Print the startup line BEFORE the markers so a scenario that waits for
+  # the marker can safely read the log afterwards.
+  echo "caddy double listening"
+  : > "$state/proc-caddy"
+  : > "$state/caddy-printed"
+  exec /usr/bin/sleep 30
+fi
+exit 0
+EOF
+  chmod 0755 "$caddy_double"
 }
 
 # run_get_object [KEY=VALUE...]
