@@ -481,21 +481,28 @@ run_suite() {
 
 # run_self_check: prove the suite's assertions bite. Phase 1 runs the suite
 # and requires green; phase 2 flips one expectation via SELF_CHECK_BREAK and
-# requires the suite to go red.
+# requires the suite to go red. Each phase runs in a SUBSHELL so
+# run_scenario's internal `set -e` restoration (which would otherwise leak
+# into this function's set +e region and kill the script on phase 2's
+# intentionally-red tail test) stays scoped.
 run_self_check() {
   local phase1_rc=0 phase2_rc=0
   log "self-check phase 1: the suite must pass on its own"
   SKIPPED=0
   FAILED=0
   set +e
-  run_suite
+  (
+    run_suite
+  )
   phase1_rc=$?
   log "self-check phase 2: a broken assertion must fail the suite"
   SKIPPED=0
   FAILED=0
   SELF_CHECK_BREAK=1
   export SELF_CHECK_BREAK
-  run_suite
+  (
+    run_suite
+  )
   phase2_rc=$?
   unset SELF_CHECK_BREAK
   set -e

@@ -329,15 +329,22 @@ scenario_buildpack_clear_cache() {
   printf '%s\n' "${REG_HOST}/drycc/e2e-builder:1" > "$E2E_ETC/buildpacks"
   echo "e2e buildpack app" > "$E2E_WS/app.txt"
   touch "$E2E_WS/.clear-cache"
+  # DRYCC_DEBUG=1 makes the build script append --verbose to the pack
+  # command; real pack never echoes its argv, but at debug level it logs
+  # "Build cache '<volume>' cleared" (validated against pack 0.40.10).
   run_imagebuilder \
     "DRYCC_STACK=buildpack" \
     "DRYCC_REGISTRY_LOCATION=off-cluster" \
     "DRYCC_REGISTRY_HOST=${REG_HOST}" \
     "DRYCC_REGISTRY_USERNAME=e2e-user" \
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
-    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-cc:${VERSION}"
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-cc:${VERSION}" \
+    "DRYCC_DEBUG=1"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
-  assert_contains "--clear-cache" "$E2E_OUT" "clear-cache flag reached pack"
+  if ! grep -qE "Build cache .+ cleared" "$E2E_OUT"; then
+    printf 'assert FAILED: no "Build cache ... cleared" line in %s\n' "$E2E_OUT" >&2
+    return 1
+  fi
   assert_manifest "$REG_HOST" drycc/e2e-app-pack-cc "$VERSION"
 }
 
@@ -412,6 +419,7 @@ main() {
     scenarios=("${CORE_SCENARIOS[@]}" "${EXTENDED_SCENARIOS[@]}")
   fi
 
+  local only_arg=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --list)
@@ -421,6 +429,7 @@ main() {
       --only)
         [ "$#" -ge 2 ] || fail "--only requires a scenario name"
         scenarios=("$2")
+        only_arg=1
         shift
         ;;
       *)
@@ -429,6 +438,11 @@ main() {
     esac
     shift
   done
+
+  # E2E_ONLY (env) selects a single scenario; an explicit --only argument wins.
+  if [ -n "$E2E_ONLY" ] && [ "$only_arg" -eq 0 ]; then
+    scenarios=("$E2E_ONLY")
+  fi
 
   log "profile=$PROFILE scenarios: ${scenarios[*]}"
   check_rootful
