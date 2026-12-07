@@ -75,7 +75,9 @@ scenario_build_container_default() {
   copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
   install_doubles
   run_build
-  assert_eq 0 "$BUILD_RC" "build exit code"
+  # SELF_CHECK_BREAK flips this expectation so the self-check can prove the
+  # suite actually fails on a broken assertion (Task 6).
+  assert_eq "${SELF_CHECK_BREAK:-0}" "$BUILD_RC" "build exit code"
   assert_call_order podman "version" "system service" "login" "build" "push"
   assert_call_contains podman \
     "login --username e2e-user --password e2e-pass registry.example.com:5000 --tls-verify=false" \
@@ -445,9 +447,65 @@ run_scenario() {
   else
     printf 'FAIL %s (exit %s)\n' "$name" "$status" >&2
     cat "$E2E_TMP/${name}.harness.out" >&2
+    dump_scenario_artifacts "$name"
     FAILED=$((FAILED + 1))
   fi
   return 0
+}
+
+# dump_scenario_artifacts <name>: copy failure evidence into the repo-mounted
+# _tests/.artifacts/<name>/ (gitignored) so debugging survives the container.
+dump_scenario_artifacts() {
+  local name=$1
+  local dest="$SCRIPT_DIR/.artifacts/$name"
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  cp -a "$E2E_TMP/${name}.harness.out" "$dest/" 2> /dev/null || true
+  cp -a "$E2E_TMP/${name}.out" "$dest/" 2> /dev/null || true
+  cp -a "$E2E_TMP/${name}/state" "$dest/" 2> /dev/null || true
+  find /workspace > "$dest/workspace-listing.txt" 2> /dev/null || true
+  printf '\033[33mWARN: artifacts for %s saved under %s\033[0m\n' "$name" "$dest" >&2
+}
+
+run_suite() {
+  local scenario
+  for scenario in "${SCENARIOS[@]}"; do
+    run_scenario "$scenario"
+  done
+  local total=${#SCENARIOS[@]}
+  local passed=$((total - FAILED - SKIPPED))
+  printf '==> %s scenarios: %s passed, %s skipped, %s failed\n' \
+    "$total" "$passed" "$SKIPPED" "$FAILED"
+  [ "$FAILED" -eq 0 ]
+}
+
+# run_self_check: prove the suite's assertions bite. Phase 1 runs the suite
+# and requires green; phase 2 flips one expectation via SELF_CHECK_BREAK and
+# requires the suite to go red.
+run_self_check() {
+  local phase1_rc=0 phase2_rc=0
+  log "self-check phase 1: the suite must pass on its own"
+  SKIPPED=0
+  FAILED=0
+  set +e
+  run_suite
+  phase1_rc=$?
+  log "self-check phase 2: a broken assertion must fail the suite"
+  SKIPPED=0
+  FAILED=0
+  SELF_CHECK_BREAK=1
+  export SELF_CHECK_BREAK
+  run_suite
+  phase2_rc=$?
+  unset SELF_CHECK_BREAK
+  set -e
+  if [ "$phase1_rc" -ne 0 ]; then
+    fail "self-check phase 1: suite red on its own (exit $phase1_rc)"
+  fi
+  if [ "$phase2_rc" -eq 0 ]; then
+    fail "self-check phase 2: suite stayed green with a broken assertion"
+  fi
+  log "self-check PASS: assertions bite (broken suite exit $phase2_rc)"
 }
 
 SKIPPED=0
@@ -476,8 +534,8 @@ main() {
         shift
         ;;
       --self-check)
-        # Implemented in a later task; reserved here so the flag is stable.
-        fail "--self-check is not implemented yet"
+        run_self_check
+        return $?
         ;;
       *)
         fail "unknown option: $1"
@@ -486,16 +544,7 @@ main() {
     shift
   done
 
-  local scenario
-  for scenario in "${SCENARIOS[@]}"; do
-    run_scenario "$scenario"
-  done
-
-  local total=${#SCENARIOS[@]}
-  local passed=$((total - FAILED - SKIPPED))
-  printf '==> %s scenarios: %s passed, %s skipped, %s failed\n' \
-    "$total" "$passed" "$SKIPPED" "$FAILED"
-  [ "$FAILED" -eq 0 ]
+  run_suite
 }
 
 main "$@"
