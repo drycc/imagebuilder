@@ -1,0 +1,5 @@
+ptype: web
+build:
+  docker: dockerfiles/web
+  arg:
+    PTYPE_ARG: "1"

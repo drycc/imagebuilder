@@ -1,0 +1,3 @@
+ptype: worker
+build:
+  docker: dockerfiles/worker

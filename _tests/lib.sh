@@ -71,6 +71,27 @@ assert_not_contains() {
 
 assert_file_contains() { assert_contains "$@"; }
 
+# assert_call_count <cmd> <pattern> <expected> <label>: number of lines in
+# the normalized call log that contain the pattern.
+assert_call_count() {
+  local cmd=$1 pattern=$2 expected=$3 label=$4
+  local file="$STATE/calls-$cmd.log" actual
+  actual=$(_normalize_calls "$file" 2> /dev/null | grep -Fc -- "$pattern" || true)
+  if [ "$actual" != "$expected" ]; then
+    printf 'assert_call_count FAILED [%s]: expected %s lines matching <%s>, got %s\n' \
+      "$label" "$expected" "$pattern" "$actual" >&2
+    return 1
+  fi
+}
+
+assert_file_exists() {
+  local file=$1 label=$2
+  if [ ! -f "$file" ]; then
+    printf 'assert_file_exists FAILED [%s]: %s does not exist\n' "$label" "$file" >&2
+    return 1
+  fi
+}
+
 assert_not_zero() {
   local value=$1 label=$2
   if [ "$value" = "0" ]; then
@@ -336,6 +357,77 @@ printf '%s\n' "$*" >> "$state/calls-sleep.log"
 exec /usr/bin/sleep 0.2
 EOF
   chmod 0755 "$sleep_double"
+
+  local rclone_double="$DOUBLES/rclone"
+  cat > "$rclone_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-rclone.log"
+printf '%s\n' "$@" >> "$state/calls-rclone.log.detail"
+
+rc_for() {
+  if [ -f "$state/rc-rclone-$1" ]; then cat "$state/rc-rclone-$1"; return; fi
+  echo 0
+}
+
+case "$1" in
+  config)
+    exit 0
+    ;;
+  lsd)
+    exit "$(rc_for lsd)"
+    ;;
+  copyto)
+    # rclone copyto <src> <dst>: materialize the fixture tgz at dst
+    if [ -n "${RCLONE_FIXTURE_TGZ:-}" ] && [ -f "$RCLONE_FIXTURE_TGZ" ]; then
+      cp "$RCLONE_FIXTURE_TGZ" "$3"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$rclone_double"
+}
+
+# run_get_object [KEY=VALUE...]
+#
+# Invokes the real get_object directly (as uid 1001 via gosu, like the build
+# pipeline does) with the doubles on PATH and the standard storage env.
+run_get_object() {
+  local out="$E2E_TMP/${SCEN}.out"
+  BUILD_RC=0
+  set +e
+  # shellcheck disable=SC2030,SC2031  # env is intentionally scoped to this subshell
+  (
+    cd "$WORKSPACE"
+    export DRYCC_UID DRYCC_GID
+    export DOUBLES_STATE="$STATE"
+    export PATH="$DOUBLES:$PATH"
+    export DRYCC_STORAGE_ACCESSKEY=key
+    export DRYCC_STORAGE_SECRETKEY=secret
+    export DRYCC_STORAGE_ENDPOINT=http://s3.example.com
+    export DRYCC_STORAGE_PATH_STYLE=true
+    export DRYCC_STORAGE_BUCKET=bucket
+    export TAR_PATH=apps/app.tgz
+    local kv
+    for kv in "$@"; do
+      # shellcheck disable=SC2163  # dynamic KEY=VALUE export; bash accepts `export "K=V"`
+      export "$kv"
+    done
+    exec gosu "${DRYCC_UID}" /usr/local/bin/get_object
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
+}
+
+# pack_fixture_tgz <src-dir>: packs the fixture directory into a tarball the
+# rclone copyto double serves; echoes the tarball path.
+pack_fixture_tgz() {
+  local src=$1 tgz
+  tgz="$E2E_TMP/${SCEN}-fixture.tgz"
+  tar -C "$src" -czf "$tgz" .
+  printf '%s' "$tgz"
 }
 
 # run_build [KEY=VALUE...]
@@ -347,6 +439,7 @@ run_build() {
   local out="$E2E_TMP/${SCEN}.out"
   BUILD_RC=0
   set +e
+  # shellcheck disable=SC2030,SC2031  # env is intentionally scoped to this subshell
   (
     cd /workspace
     export DRYCC_UID DRYCC_GID

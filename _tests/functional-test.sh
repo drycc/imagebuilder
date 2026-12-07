@@ -32,6 +32,12 @@ SCENARIOS=(
   podman-service-wait
   registries-config
   exit-trap-cleanup
+  build-container-buildarg
+  build-container-multiptype
+  build-container-dockerfile-key
+  get-object-success
+  get-object-waits-for-storage
+  tar-fetch-extract
 )
 
 scenario_prebuild_drops_privileges() {
@@ -141,6 +147,97 @@ scenario_exit_trap_cleanup() {
   assert_not_zero "$BUILD_RC" "failing build exit code"
   assert_call_contains pkill "caddy" "exit trap still kills caddy on failure"
   assert_call_contains pkill "podman" "exit trap still kills podman on failure"
+}
+
+scenario_build_container_buildarg() {
+  new_scenario_env build-container-buildarg
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-buildarg"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains podman \
+    "build . -f Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg FOO=bar --build-arg BAZ=qux" \
+    "build args from .build-arg appended in file order"
+}
+
+scenario_build_container_multiptype() {
+  new_scenario_env build-container-multiptype
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-multiptype"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains podman \
+    "build . -f dockerfiles/web --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg PTYPE_ARG=1" \
+    "web ptype build with its build args"
+  assert_call_contains podman \
+    "build . -f dockerfiles/worker --tag registry.example.com:5000/drycc/testapp:git-abc123-worker --network host" \
+    "worker ptype build"
+  assert_call_count podman "build ." 2 "exactly two ptype builds"
+  assert_contains "PTYPE_ARG=1" /home/drycc/.config/build-arg-web "ptype build-arg file"
+}
+
+scenario_build_container_dockerfile_key() {
+  new_scenario_env build-container-dockerfile-key
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-dockerfile-key"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains podman \
+    "build . -f dockerfiles/custom --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host" \
+    "build.docker key selects the dockerfile"
+}
+
+scenario_get_object_success() {
+  new_scenario_env get-object-success
+  install_doubles
+  run_get_object
+  assert_eq 0 "$BUILD_RC" "get_object exit code"
+  assert_call_contains rclone "config create storage s3 provider=Other" \
+    "rclone config from DRYCC_STORAGE_* env"
+  assert_call_contains rclone "access_key_id=key" "access key"
+  assert_call_contains rclone "secret_access_key=secret" "secret key"
+  assert_call_contains rclone "endpoint=http://s3.example.com" "endpoint"
+  assert_call_contains rclone "force_path_style=true" "path style"
+  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz /tmp/app.tgz" "copy source and destination"
+  assert_not_contains "waiting for object storage" "$E2E_TMP/$SCEN.out" "no retry needed"
+}
+
+scenario_get_object_waits_for_storage() {
+  new_scenario_env get-object-waits-for-storage
+  install_doubles
+  echo 1 > "$STATE/rc-rclone-lsd"
+  run_get_object
+  assert_eq 0 "$BUILD_RC" "get_object exit code"
+  assert_contains "waiting for object storage to become ready..." "$E2E_TMP/$SCEN.out" \
+    "retry message"
+  assert_call_contains sleep "9s" "storage wait sleeps 9s"
+  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz" "copy still runs after retry"
+}
+
+scenario_tar_fetch_extract() {
+  new_scenario_env tar-fetch-extract
+  install_doubles
+  local tgz
+  tgz=$(pack_fixture_tgz "$SCRIPT_DIR/fixtures/apps/tarball-src")
+  run_build \
+    "TAR_PATH=apps/app.tgz" \
+    "RCLONE_FIXTURE_TGZ=$tgz" \
+    "DRYCC_STORAGE_ACCESSKEY=key" \
+    "DRYCC_STORAGE_SECRETKEY=secret" \
+    "DRYCC_STORAGE_ENDPOINT=http://s3.example.com" \
+    "DRYCC_STORAGE_PATH_STYLE=true" \
+    "DRYCC_STORAGE_BUCKET=bucket"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz /tmp/app.tgz" "tar fetched"
+  assert_file_exists /workspace/app-marker.txt "tar extracted into workspace"
+  assert_file_exists /workspace/Dockerfile "extracted app has a Dockerfile"
+
+  new_scenario_env tar-fetch-extract
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_not_contains rclone "copyto" "no fetch without TAR_PATH"
 }
 
 # ---------------------------------------------------------------------------

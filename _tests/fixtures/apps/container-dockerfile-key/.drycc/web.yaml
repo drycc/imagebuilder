@@ -1,0 +1,3 @@
+ptype: web
+build:
+  docker: dockerfiles/custom
