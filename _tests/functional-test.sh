@@ -17,10 +17,11 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/lib.sh"
 
 # Activate installed stacks (jq/yq/gosu) exactly as the production entrypoint
-# does; a no-op outside the container.
+# does; a no-op outside the container. Redirected: some stack profile.d
+# scripts emit blank lines that would pollute --list output.
 if [ -f /usr/bin/init-stack ]; then
-  # shellcheck source=/dev/null
-  source /usr/bin/init-stack
+  # shellcheck source=/dev/null disable=SC2030,SC2031
+  source /usr/bin/init-stack > /dev/null
 fi
 
 SCENARIOS=(
@@ -42,6 +43,11 @@ SCENARIOS=(
   registry-proxy-required
   caddy-start-failure
   debug-log-level
+  pack-builder-config
+  buildpack-command
+  buildpack-clear-cache
+  buildpack-verbose
+  buildpack-failure
 )
 
 scenario_prebuild_drops_privileges() {
@@ -329,6 +335,80 @@ scenario_debug_log_level() {
       fi
     done
   done
+}
+
+scenario_pack_builder_config() {
+  new_scenario_env pack-builder-config
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code (default builder)"
+  assert_call_contains pack \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --lifecycle-image registry.drycc.cc/drycc/buildpacks:trixie" \
+    "default builder from /etc/imagebuilder/buildpacks"
+
+  new_scenario_env pack-builder-config
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  echo "registry.example.com/custom/builder:1" > /workspace/.pack-builder
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code (overridden builder)"
+  assert_call_contains pack \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.example.com/custom/builder:1 --lifecycle-image registry.example.com/custom/builder:1" \
+    "workspace .pack-builder overrides the default"
+  assert_contains "Using builder registry.example.com/custom/builder:1" \
+    "$E2E_TMP/$SCEN.out" "builder announced in the log"
+}
+
+scenario_buildpack_command() {
+  new_scenario_env buildpack-command
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains pack \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --lifecycle-image registry.drycc.cc/drycc/buildpacks:trixie --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
+    "full pack invocation line"
+  assert_contains "PACK_VOLUME_KEY=testapp" "$STATE/calls-pack.log.detail" \
+    "PACK_VOLUME_KEY exported for the pack volume"
+  assert_contains "DOCKER_HOST=unix:///run/podman/podman.sock" "$STATE/calls-pack.log.detail" \
+    "DOCKER_HOST derived from podman info"
+  assert_contains "FOO=bar" "$STATE/calls-pack.log.detail" "env-file carries .build-arg"
+}
+
+scenario_buildpack_clear_cache() {
+  new_scenario_env buildpack-clear-cache
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  touch /workspace/.clear-cache
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains pack " --network host --clear-cache" "clear-cache flag appended last"
+}
+
+scenario_buildpack_verbose() {
+  new_scenario_env buildpack-verbose
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  install_doubles
+  run_build "DRYCC_STACK=buildpack" "DRYCC_DEBUG=1"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains pack " --network host --verbose" "verbose flag appended in debug mode"
+  assert_call_not_contains pack " --clear-cache" "no clear-cache without the file"
+}
+
+scenario_buildpack_failure() {
+  new_scenario_env buildpack-failure
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  install_doubles
+  echo 1 > "$STATE/rc-pack"
+  run_build "DRYCC_STACK=buildpack"
+  assert_not_zero "$BUILD_RC" "pack failure propagates"
+
+  new_scenario_env buildpack-failure
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code without forced failure"
 }
 
 # ---------------------------------------------------------------------------

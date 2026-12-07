@@ -410,6 +410,32 @@ fi
 exit 0
 EOF
   chmod 0755 "$caddy_double"
+
+  local pack_double="$DOUBLES/pack"
+  cat > "$pack_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-pack.log"
+{
+  printf '%s\n' "$@" >> "$state/calls-pack.log.detail"
+  printf 'PACK_VOLUME_KEY=%s\n' "${PACK_VOLUME_KEY:-}"
+  printf 'DOCKER_HOST=%s\n' "${DOCKER_HOST:-}"
+  prev=
+  for arg in "$@"; do
+    if [ "$prev" = "--env-file" ]; then
+      printf -- '--env-file %s content:\n' "$arg"
+      cat "$arg" 2> /dev/null || true
+    fi
+    prev=$arg
+  done
+} >> "$state/calls-pack.log.detail" 2>/dev/null
+
+if [ -f "$state/rc-pack" ]; then
+  exit "$(cat "$state/rc-pack")"
+fi
+exit 0
+EOF
+  chmod 0755 "$pack_double"
 }
 
 # run_get_object [KEY=VALUE...]
