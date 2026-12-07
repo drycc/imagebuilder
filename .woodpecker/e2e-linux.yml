@@ -1,0 +1,42 @@
+# Imagebuilder E2E: real registry, real inner podman builds, real pack.
+# Requires a ROOTFUL e2e agent (the inner podman builds map the image's
+# subuid range 200000-201000 via newuidmap, which rootless agents cannot
+# delegate) and should not share an agent with build-linux/chart
+# (nested builds are CPU/disk-IO sensitive).
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - PROFILE=core bash _tests/imagebuilder-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
+
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended bash _tests/imagebuilder-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
+  when:
+    event:
+    - push
+    - tag
+    - cron
+
+depends_on:
+- test-linux

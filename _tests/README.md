@@ -10,7 +10,7 @@ Two layers, following the drycc/controller `_tests` conventions:
 - **L2 real-run integration suite** (`imagebuilder-e2e.sh`): runs the
   production image via `podman run --privileged` against a real `registry:2`,
   real inner podman builds, real caddy proxy and a real S3 fixture. See the
-  L2 section below (added with the e2e suite).
+  L2 section below.
 
 The design lives in `docs/specs/2026-12-07-imagebuilder-test-suite-design.md`.
 
@@ -109,3 +109,89 @@ markers, then sleeps 30 s.
 On failure each scenario copies its output, state directory and workspace
 listing into `_tests/.artifacts/<scenario>/` (gitignored) and prints the
 path.
+
+## L2 usage
+
+```bash
+make test-e2e            # core profile (6 scenarios) — the PR gate
+make test-e2e-extended   # core + buildpack scenarios
+
+bash _tests/imagebuilder-e2e.sh --list
+E2E_ONLY=container-build-offcluster bash _tests/imagebuilder-e2e.sh
+E2E_KEEP=1 bash _tests/imagebuilder-e2e.sh     # keep registry + artifacts
+```
+
+The suite fails fast with a diagnostic when the runner is not rootful:
+the inner podman builds map the image's subuid range 200000-201000 via
+`newuidmap`, which a rootless outer container cannot delegate (host user
+subuid ranges do not cover it). This is a capability requirement, not a
+skip: a green run must mean the real builds happened.
+
+### L2 scenarios
+
+Core: `container-build-offcluster`, `container-build-oncluster` (real caddy
+proxy), `container-multi-ptype`, `tar-fetch-build` (real rclone S3 fetch →
+real build), `container-build-failure` (broken Dockerfile → no manifest),
+`chart-config` (`helm template`-rendered ConfigMap consumed by a real run).
+
+Extended: `buildpack-build`, `buildpack-clear-cache` — real `pack build
+--publish` against a minimal locally-built CNB builder (busybox stack +
+no-op buildpack; no public builder images). The builder recipe is
+empirically validated against the pack/lifecycle versions shipped in the
+production image.
+
+### L2 environment
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROFILE` | `core` | `core` or `extended` |
+| `E2E_ONLY` | unset | Run one scenario |
+| `E2E_KEEP` | `0` | Keep the registry and artifacts |
+| `DEV_REGISTRY` | `registry.drycc.cc` | Registry prefix for the built image |
+| `CODENAME` | `trixie` | Base image codename |
+| `VERSION` | `git-<short SHA>` | Production image tag |
+
+### Runner requirements
+
+- **Rootful podman** (agent runs as root), cgroup v2, privileged containers.
+- curl, bash, tar, helm (chart-config), unzip (S3 fallback server only).
+- ≥4 vCPU / 8 GiB RAM / 20 GiB free SSD. Do not share the agent with
+  `build-linux`/`chart` (nested builds are CPU/disk-IO sensitive).
+- No kind, no kubectl.
+- The e2e registry is plain HTTP on a free loopback port; the fixture
+  `registries.conf` marks it insecure for the inner podman.
+
+### Failure artifacts (L2)
+
+On failure the scenario's `run.out`, `harness.out` and the scenario
+directory (workspace listing, config dumps) are kept under the printed
+`E2E_TMP` path; `E2E_KEEP=1` always preserves them. The registry container
+is removed on exit unless kept.
+
+### L1 ↔ L2 coverage mapping (doubles stay honest)
+
+Every doubled CLI path in L1 has an L2 scenario exercising the real CLI on
+the same script path:
+
+| Double (L1) | Real CLI (L2) |
+|---|---|
+| podman login (both branches) | `container-build-offcluster`, `container-build-oncluster` |
+| podman build/push | `container-build-offcluster`, `container-multi-ptype`, `container-build-failure` |
+| podman images -q | `container-build-failure` (absence asserted) |
+| caddy reverse-proxy | `container-build-oncluster` (real caddy in-image) |
+| rclone config/lsd/copyto | `tar-fetch-build` (real rclone S3 fetch) |
+| pack build (full argv) | `buildpack-build`, `buildpack-clear-cache` |
+| ps -C / pkill / sleep | exercised implicitly by every L2 scenario |
+| get_object script | `tar-fetch-extract` (L1, real script) + `tar-fetch-build` (L2, real S3) |
+
+### Product observations surfaced by the suite (not fixed here)
+
+- `prebuild` silently proceeds as root when `DRYCC_UID` is unset (gosu ""
+  falls through); the k8s Job always sets it.
+- `build:126-128`: the quiet-mode `> /dev/null` appended to `caddy_command`
+  is a string, never re-parsed as a redirect — caddy output reaches the
+  build log in quiet mode too (real caddy tolerates the stray args, so it
+  is log noise only).
+- `PACK_VOLUME_KEY` (build:195) is genuinely required: real pack warns
+  "PACK_VOLUME_KEY is unset" and loses its volume cache without it.
+
