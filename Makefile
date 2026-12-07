@@ -1,6 +1,7 @@
 SHORT_NAME ?= imagebuilder
 DRYCC_REGISTRY ?= ${DEV_REGISTRY}
 PLATFORM ?= linux/amd64,linux/arm64
+CODENAME ?= trixie
 
 export GO15VENDOREXPERIMENT=1
 
@@ -10,7 +11,8 @@ include versioning.mk
 
 SHELL_SCRIPTS = $(wildcard _scripts/*.sh) \
 				rootfs/usr/local/bin/* \
-				rootfs/imagebuilder/*
+				rootfs/imagebuilder/* \
+				$(wildcard _tests/*.sh)
 
 # The following variables describe the containerized development environment
 # and other build options
@@ -50,13 +52,29 @@ kube-service: kube-secrets
 kube-clean:
 	- kubectl delete rc drycc-${SHORT_NAME}-rc
 
+check-podman:
+	@if [ -z $$(which podman) ]; then \
+	  echo "Missing \`podman\` client which is required for development"; \
+	  exit 2; \
+	fi
+
 test: test-style test-functional
 
 test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)
 
-test-functional:
-	@echo "Implement functional tests in _tests directory"
+podman-build-test: check-podman
+	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE}.test -f rootfs/Dockerfile.test rootfs
+
+test-functional: podman-build-test
+	podman run --privileged --rm -e SKIP_PREBUILD -v ${CURDIR}:/test -w /test ${IMAGE}.test bash /test/_tests/functional-test.sh
+
+test-e2e:
+	PROFILE=core bash _tests/imagebuilder-e2e.sh
+
+test-e2e-extended:
+	PROFILE=extended bash _tests/imagebuilder-e2e.sh
 
 .PHONY: all bootstrap build podman-build podman-push deploy kube-pod kube-secrets \
-	secrets kube-service kube-clean test
+	secrets kube-service kube-clean test check-podman test-style podman-build-test \
+	test-functional test-e2e test-e2e-extended
