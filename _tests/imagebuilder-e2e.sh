@@ -33,7 +33,14 @@ VERSION=${VERSION:-git-$(git -C "$REPO_ROOT" rev-parse --short HEAD 2> /dev/null
 IMAGE="$DEV_REGISTRY/drycc/imagebuilder:$VERSION"
 export DEV_REGISTRY CODENAME VERSION
 
-CORE_SCENARIOS=(container-build-offcluster)
+CORE_SCENARIOS=(
+  container-build-offcluster
+  container-build-oncluster
+  container-multi-ptype
+  tar-fetch-build
+  container-build-failure
+  chart-config
+)
 EXTENDED_SCENARIOS=()
 
 # ---------------------------------------------------------------------------
@@ -59,6 +66,153 @@ EOF
   assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
 }
 
+scenario_container_build_oncluster() {
+  new_e2e_scenario container-build-oncluster
+  prepare_etc
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN touch /ok
+EOF
+  local proxy_port
+  proxy_port=$(free_port)
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=on-cluster" \
+    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:${proxy_port}" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=127.0.0.1:${proxy_port}/drycc/e2e-app:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_contains "Process caddy started" "$E2E_OUT" "real caddy proxy started"
+  # the push went through the caddy proxy; the manifest is reachable directly
+  assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
+}
+
+scenario_container_multiptype() {
+  new_e2e_scenario container-multi-ptype
+  prepare_etc
+  mkdir -p "$E2E_WS/.drycc" "$E2E_WS/dockerfiles/web" "$E2E_WS/dockerfiles/worker"
+  cat > "$E2E_WS/.drycc/web.yaml" <<EOF
+ptype: web
+build:
+  docker: dockerfiles/web
+EOF
+  cat > "$E2E_WS/.drycc/worker.yaml" <<EOF
+ptype: worker
+build:
+  docker: dockerfiles/worker
+EOF
+  cat > "$E2E_WS/dockerfiles/web/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN touch /ok-web
+EOF
+  cat > "$E2E_WS/dockerfiles/worker/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN touch /ok-worker
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
+  assert_manifest "$REG_HOST" drycc/e2e-app-worker "$VERSION"
+}
+
+scenario_tar_fetch_build() {
+  new_e2e_scenario tar-fetch-build
+  prepare_etc
+  # seed the fixture tgz into the s3 fixture bucket "apps"
+  mkdir -p "$E2E_TMP/s3/apps"
+  tar -C "$SCRIPT_DIR/fixtures/apps/tarball-src" -czf "$E2E_TMP/s3/apps/app.tgz" .
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app:${VERSION}" \
+    "DRYCC_STORAGE_ACCESSKEY=${S3_KEY}" \
+    "DRYCC_STORAGE_SECRETKEY=${S3_SECRET}" \
+    "DRYCC_STORAGE_ENDPOINT=${S3_URL}" \
+    "DRYCC_STORAGE_PATH_STYLE=true" \
+    "DRYCC_STORAGE_BUCKET=apps" \
+    "TAR_PATH=app.tgz"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_file_exists "$E2E_WS/app-marker.txt" "tarball extracted into workspace"
+  assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
+}
+
+scenario_container_build_failure() {
+  new_e2e_scenario container-build-failure
+  prepare_etc
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN /bin/false
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-fail:${VERSION}"
+  assert_not_zero "$E2E_RC" "broken Dockerfile fails the build"
+  assert_manifest_absent "$REG_HOST" drycc/e2e-app-fail "$VERSION"
+}
+
+# extract_chart_config <rendered-yaml> <key>: prints a ConfigMap data value —
+# either a quoted scalar or a 4-space-indented literal block.
+extract_chart_config() {
+  local file=$1 key=$2
+  awk -v key="$key" '
+    !done && index($0, "  " key ": \"") == 1 {
+      line = $0
+      sub("^  " key ": \"", "", line)
+      sub("\"$", "", line)
+      print line
+      done = 1
+      next
+    }
+    !done && index($0, "  " key ": |") == 1 { block = 1; next }
+    block {
+      if (index($0, "    ") == 1) { print substr($0, 5); next }
+      exit
+    }
+  ' "$file"
+}
+
+scenario_chart_config() {
+  new_e2e_scenario chart-config
+  local rendered="$E2E_TMP/chart-rendered.yaml"
+  command -v helm > /dev/null 2>&1 || fail "helm is required for chart-config"
+  helm template "$REPO_ROOT/charts/imagebuilder" > "$rendered"
+  extract_chart_config "$rendered" buildpacks > "$E2E_ETC/buildpacks"
+  extract_chart_config "$rendered" "auths.json" > "$E2E_ETC/auths.json"
+  extract_chart_config "$rendered" "registries.conf" > "$E2E_ETC/registries.conf"
+  [ -s "$E2E_ETC/buildpacks" ] || fail "chart extraction produced empty buildpacks"
+  [ -s "$E2E_ETC/registries.conf" ] || fail "chart extraction produced empty registries.conf"
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN touch /ok
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-chart:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_files_equal "$E2E_ETC/registries.conf" \
+    "$E2E_HOME/.config/containers/registries.conf" "chart-rendered registries.conf consumed"
+  assert_manifest "$REG_HOST" drycc/e2e-chart "$VERSION"
+}
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -76,7 +230,6 @@ cleanup() {
   fi
   exit "$status"
 }
-trap cleanup EXIT
 
 run_scenario() {
   local name=$1 status
@@ -157,6 +310,7 @@ main() {
     || fail "privileged containers cannot mount on this agent (rootful? cgroup v2?)"
   log "rootful capability check passed"
   start_local_registry
+  start_s3_fixture
 
   local scenario
   FAILED=0
@@ -168,4 +322,9 @@ main() {
   [ "$FAILED" -eq 0 ]
 }
 
-main "$@"
+# Execute only when run directly; sourcing defines the scenario functions so
+# harness-level verification can drive them without the orchestrator.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  trap cleanup EXIT
+  main "$@"
+fi
