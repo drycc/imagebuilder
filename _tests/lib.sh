@@ -10,6 +10,9 @@
 if [ -z "${E2E_TMP:-}" ]; then
   E2E_TMP=$(mktemp -d "${TMPDIR:-/tmp}/drycc-imagebuilder-test.XXXXXX")
 fi
+# Scenario scripts run as uid 1001 and must be able to traverse into
+# E2E_TMP and the per-scenario directories (mktemp creates them 0700).
+chmod 0711 "$E2E_TMP"
 
 DRYCC_UID=${DRYCC_UID:-1001}
 DRYCC_GID=${DRYCC_GID:-1001}
@@ -68,6 +71,76 @@ assert_not_contains() {
 
 assert_file_contains() { assert_contains "$@"; }
 
+assert_not_zero() {
+  local value=$1 label=$2
+  if [ "$value" = "0" ]; then
+    printf 'assert_not_zero FAILED [%s]: value is 0\n' "$label" >&2
+    return 1
+  fi
+}
+
+assert_files_equal() {
+  local a=$1 b=$2 label=$3
+  if ! cmp -s "$a" "$b"; then
+    printf 'assert_files_equal FAILED [%s]: %s differs from %s\n' "$label" "$a" "$b" >&2
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Doubles call-log assertions.
+#
+# Doubles write calls-<cmd>.log (one argv per line, space-joined). Lines from
+# the podman double carry the fixed alias prefix
+# `--log-level <lvl> --cgroup-manager=cgroupfs --events-backend=file`,
+# which is stripped before matching.
+# ---------------------------------------------------------------------------
+
+_normalize_calls() {
+  sed 's/^--log-level [a-z]* --cgroup-manager=[a-z]* --events-backend=[a-z]* //' "$1"
+}
+
+assert_call_contains() {
+  local cmd=$1 pattern=$2 label=$3
+  local file="$STATE/calls-$cmd.log"
+  if [ ! -f "$file" ] || ! _normalize_calls "$file" | grep -Fq -- "$pattern"; then
+    printf 'assert_call_contains FAILED [%s]: <%s> not found in %s\n' \
+      "$label" "$pattern" "$file" >&2
+    return 1
+  fi
+}
+
+assert_call_not_contains() {
+  local cmd=$1 pattern=$2 label=$3
+  local file="$STATE/calls-$cmd.log"
+  if [ -f "$file" ] && _normalize_calls "$file" | grep -Fq -- "$pattern"; then
+    printf 'assert_call_not_contains FAILED [%s]: <%s> found in %s\n' \
+      "$label" "$pattern" "$file" >&2
+    return 1
+  fi
+}
+
+# assert_call_order <cmd> <pattern...>: the first line matching each pattern
+# must appear strictly after the previous pattern's first match.
+assert_call_order() {
+  local cmd=$1
+  shift
+  local file="$STATE/calls-$cmd.log" last=0 n pattern
+  if [ ! -f "$file" ]; then
+    printf 'assert_call_order FAILED: no log %s\n' "$file" >&2
+    return 1
+  fi
+  for pattern in "$@"; do
+    n=$(_normalize_calls "$file" | grep -Fn -- "$pattern" | head -n 1 | cut -d: -f 1)
+    if [ -z "$n" ] || [ "$n" -le "$last" ]; then
+      printf 'assert_call_order FAILED: <%s> missing or out of order in %s\n' \
+        "$pattern" "$file" >&2
+      return 1
+    fi
+    last=$n
+  done
+}
+
 # ---------------------------------------------------------------------------
 # L1 functional-suite helpers
 # ---------------------------------------------------------------------------
@@ -84,19 +157,35 @@ BUILD_RC=0
 # build script extracts tarballs into the absolute path /workspace (build:104)
 # and prebuild chowns that same path, so the scenarios must exercise the real
 # one. /workspace is cleaned before every scenario.
+#
+# SCEN_HOME is always /home/drycc: prebuild execs `gosu <uid>`, and gosu
+# resets HOME to the target user's passwd home — the harness cannot point it
+# elsewhere (this matches production, where the image bakes /home/drycc).
+# Per-scenario isolation comes from cleaning the dotdirs instead.
 new_scenario_env() {
   SCEN=$1
   local base="$E2E_TMP/$SCEN"
   rm -rf "$base"
-  mkdir -p "$base/home" "$base/state"
+  mkdir -p "$base/state"
+  chmod 0755 "$base"
   chmod 0777 "$base/state"
-  chown "${DRYCC_UID}:${DRYCC_GID}" "$base/home"
   rm -rf /workspace
   mkdir -p /workspace
-  SCEN_HOME="$base/home"
+  rm -rf /home/drycc/.config /home/drycc/.docker
+  chown "${DRYCC_UID}:${DRYCC_GID}" /home/drycc
+  if [ -d /etc/imagebuilder.orig ]; then
+    rm -rf /etc/imagebuilder
+    cp -a /etc/imagebuilder.orig /etc/imagebuilder
+  fi
+  SCEN_HOME=/home/drycc
   STATE="$base/state"
   WORKSPACE=/workspace
+  DOUBLES="$base/doubles"
   BUILD_RC=0
+}
+
+copy_fixture() {
+  cp -a "$1/." /workspace/
 }
 
 # run_prebuild <command...>
@@ -106,12 +195,16 @@ new_scenario_env() {
 run_prebuild() {
   local out="$E2E_TMP/${SCEN}.out"
   BUILD_RC=0
+  set +e
   (
     cd "$WORKSPACE"
-    export HOME="$SCEN_HOME"
     export DRYCC_UID DRYCC_GID
+    # HOME is not set here: prebuild execs gosu, which resets HOME to the
+    # target user's passwd home (/home/drycc) regardless.
     /imagebuilder/prebuild "$@"
-  ) > "$out" 2>&1 || BUILD_RC=$?
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
 }
 
 # can_mount_rshared
@@ -133,4 +226,151 @@ resolve_privilege_mode() {
     fi
   fi
   export SKIP_PREBUILD
+}
+
+# ---------------------------------------------------------------------------
+# Doubles protocol
+#
+# install_doubles writes command doubles into $DOUBLES (prepended to PATH by
+# run_build). Doubles locate their state via $DOUBLES_STATE (=$STATE) and:
+#   - append one space-joined argv line to $STATE/calls-<cmd>.log
+#   - append one element per line to $STATE/calls-<cmd>.log.detail (debugging)
+#   - exit with $STATE/rc-<cmd>-<sub> (then rc-<cmd>) content when present
+#   - $STATE/proc-<name> presence makes `ps -C <name>` succeed
+# ---------------------------------------------------------------------------
+
+install_doubles() {
+  mkdir -p "$DOUBLES"
+  local podman_double="$DOUBLES/podman"
+  cat > "$podman_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-podman.log"
+printf '%s\n' "$@" >> "$state/calls-podman.log.detail"
+
+rc_for() {
+  if [ -f "$state/rc-podman-$1" ]; then cat "$state/rc-podman-$1"; return; fi
+  if [ -f "$state/rc-podman" ]; then cat "$state/rc-podman"; return; fi
+  echo 0
+}
+
+# The build script always invokes podman through an alias that prefixes the
+# flags `--log-level <lvl> --cgroup-manager=cgroupfs --events-backend=file`
+# (mixed space and equals forms, e.g. `--log-level error` but
+# `--cgroup-manager=cgroupfs`); skip them to find the real subcommand.
+# Direct calls without the prefix (variable-expansion invocations such as
+# `$podman_build`) also work: the loop breaks immediately.
+args=("$@")
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  case "${args[$i]}" in
+    --log-level) i=$((i + 2)) ;;
+    --log-level=*) i=$((i + 1)) ;;
+    --cgroup-manager) i=$((i + 2)) ;;
+    --cgroup-manager=*) i=$((i + 1)) ;;
+    --events-backend) i=$((i + 2)) ;;
+    --events-backend=*) i=$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+sub=${args[$i]:-}
+
+case "$sub" in
+  version)
+    count=0
+    [ -f "$state/version-count" ] && count=$(cat "$state/version-count")
+    count=$((count + 1))
+    echo "$count" > "$state/version-count"
+    if [ "$count" -eq 1 ]; then
+      # build:97 reexec-fix path: the first call fails silently
+      exit 1
+    fi
+    echo "podman version 99.0"
+    ;;
+  system)
+    rc=$(rc_for service)
+    if [ "$rc" != 0 ]; then exit "$rc"; fi
+    : > "$state/proc-podman"
+    ;;
+  info)
+    cat "$state/podman-socket" 2> /dev/null || echo "/run/podman/podman.sock"
+    ;;
+  login | build | push)
+    exit "$(rc_for "$sub")"
+    ;;
+  images)
+    name=${args[$((i + 2))]}
+    safe=$(printf '%s' "$name" | tr '/:' '__')
+    cat "$state/images/$safe" 2> /dev/null
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$podman_double"
+
+  local ps_double="$DOUBLES/ps"
+  cat > "$ps_double" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-C" ] && [ -n "${DOUBLES_STATE:-}" ]; then
+  [ -f "$DOUBLES_STATE/proc-$2" ] && exit 0
+  exit 1
+fi
+exec /usr/bin/ps "$@"
+EOF
+  chmod 0755 "$ps_double"
+
+  local pkill_double="$DOUBLES/pkill"
+  cat > "$pkill_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:-/dev/null}
+printf '%s\n' "$*" >> "$state/calls-pkill.log"
+exit 0
+EOF
+  chmod 0755 "$pkill_double"
+
+  local sleep_double="$DOUBLES/sleep"
+  cat > "$sleep_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:-/dev/null}
+printf '%s\n' "$*" >> "$state/calls-sleep.log"
+exec /usr/bin/sleep 0.2
+EOF
+  chmod 0755 "$sleep_double"
+}
+
+# run_build [KEY=VALUE...]
+#
+# Invokes the real build pipeline (prebuild -> gosu -> build, or gosu -> build
+# in the degraded SKIP_PREBUILD mode) with the doubles on PATH, the standard
+# scenario environment, and any KEY=VALUE overrides applied last.
+run_build() {
+  local out="$E2E_TMP/${SCEN}.out"
+  BUILD_RC=0
+  set +e
+  (
+    cd /workspace
+    export DRYCC_UID DRYCC_GID
+    export DOUBLES_STATE="$STATE"
+    export PATH="$DOUBLES:$PATH"
+    # HOME is not set here: both invocation paths go through gosu, which
+    # resets HOME to the target user's passwd home (/home/drycc).
+    export DRYCC_STACK=container
+    export DRYCC_REGISTRY_LOCATION=off-cluster
+    export DRYCC_REGISTRY_USERNAME=e2e-user
+    export DRYCC_REGISTRY_PASSWORD=e2e-pass
+    export DRYCC_REGISTRY_HOST=registry.example.com:5000
+    export IMAGE_NAME=registry.example.com:5000/drycc/testapp:git-abc123
+    local kv
+    for kv in "$@"; do
+      # shellcheck disable=SC2163  # dynamic KEY=VALUE export; bash accepts `export "K=V"`
+      export "$kv"
+    done
+    if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
+      chown -R "${DRYCC_UID}:${DRYCC_GID}" /workspace
+      exec gosu "${DRYCC_UID}" /imagebuilder/build
+    fi
+    exec /imagebuilder/prebuild /imagebuilder/build
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
 }

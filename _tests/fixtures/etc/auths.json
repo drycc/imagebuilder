@@ -1,0 +1,7 @@
+{
+    "auths": {
+        "registry.example.com:5000": {
+            "auth": "ZWUyZS11c2VyOmUyZS1wYXNz"
+        }
+    }
+}
