@@ -478,6 +478,206 @@ pack_fixture_tgz() {
   printf '%s' "$tgz"
 }
 
+# ---------------------------------------------------------------------------
+# L2 real-run integration helpers (host side, used by imagebuilder-e2e.sh)
+#
+# These functions are plain definitions; the L1 suite never calls them, so
+# they stay inert inside the functional-test container.
+# ---------------------------------------------------------------------------
+
+# free_port: prints a TCP port on 127.0.0.1 that nothing is listening on.
+free_port() {
+  local port
+  while :; do
+    port=$((20000 + RANDOM % 20000))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+      echo "$port"
+      return 0
+    fi
+  done
+}
+
+REG_HOST=""
+REGISTRY_NAME="imagebuilder-e2e-registry"
+
+# start_local_registry: runs registry:2 on a free host port (host network),
+# exports REG_HOST (127.0.0.1:<port>) and seeds busybox as
+# $REG_HOST/library/busybox:latest.
+start_local_registry() {
+  local port
+  port=$(free_port)
+  REG_HOST="127.0.0.1:${port}"
+  podman rm -f "$REGISTRY_NAME" > /dev/null 2>&1 || true
+  podman run -d --name "$REGISTRY_NAME" --network host \
+    -e "REGISTRY_HTTP_ADDR=:${port}" \
+    -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
+    docker.io/library/registry:2 > /dev/null
+  if ! wait_for 30 curl -fsS "http://${REG_HOST}/v2/" > /dev/null 2>&1; then
+    fail "local registry did not become ready at ${REG_HOST}"
+  fi
+  podman image exists docker.io/library/busybox:latest \
+    || podman pull docker.io/library/busybox:latest > /dev/null
+  podman tag docker.io/library/busybox:latest "${REG_HOST}/library/busybox:latest"
+  podman push --tls-verify=false "${REG_HOST}/library/busybox:latest" > /dev/null
+  log "local registry ready at ${REG_HOST} (busybox seeded)"
+}
+
+stop_local_registry() {
+  podman rm -f "$REGISTRY_NAME" > /dev/null 2>&1 || true
+}
+
+# start_s3_fixture: serves $E2E_TMP/s3 over the rclone S3 server on a free
+# port; exports S3_PORT/S3_URL/S3_KEY/S3_SECRET.
+start_s3_fixture() {
+  local port bin
+  mkdir -p "$E2E_TMP/s3" "$E2E_TMP/bin"
+  bin=
+  # feature probe: old rclone (pre-1.63) prints help and exits 0 for unknown
+  # `serve s3`, so check the serve subcommand list instead
+  if command -v rclone > /dev/null 2>&1 && rclone serve --help 2>&1 | grep -qw s3; then
+    bin=rclone
+  else
+    bin="$E2E_TMP/bin/rclone"
+    if [ ! -x "$bin" ] || ! "$bin" serve s3 --help > /dev/null 2>&1; then
+      local zip="$E2E_TMP/rclone.zip"
+      curl -fsSL --retry 3 -o "$zip" \
+        "https://downloads.rclone.org/rclone-current-linux-amd64.zip" \
+        || fail "cannot download rclone for the S3 fixture"
+      command -v unzip > /dev/null 2>&1 \
+        || fail "unzip is required to unpack the rclone S3 fixture server"
+      unzip -o -j "$zip" '*/rclone' -d "$E2E_TMP/bin" > /dev/null \
+        || fail "cannot unpack rclone"
+      chmod +x "$bin"
+    fi
+  fi
+  port=$(free_port)
+  S3_PORT=$port
+  S3_URL="http://127.0.0.1:${port}"
+  S3_KEY=e2e-user
+  S3_SECRET=e2e-secret
+  "$bin" serve s3 "$E2E_TMP/s3" --addr "127.0.0.1:${port}" \
+    --auth-key "${S3_KEY},${S3_SECRET}" > "$E2E_TMP/s3-server.log" 2>&1 &
+  S3_PID=$!
+  # The server requires SigV4 auth, so unauthenticated probes get 403/400;
+  # readiness means ANY HTTP response (code != 000).
+  local code=000
+  for _ in $(seq 1 30); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$S3_URL/" 2>/dev/null || echo 000)
+    [ "$code" != "000" ] && break
+    sleep 1
+  done
+  if [ "$code" = "000" ]; then
+    fail "rclone s3 fixture did not become ready at $S3_URL (log: $E2E_TMP/s3-server.log)"
+  fi
+  log "s3 fixture ready at $S3_URL (bucket dir $E2E_TMP/s3, server: $bin)"
+}
+
+stop_s3_fixture() {
+  if [ -n "${S3_PID:-}" ]; then
+    kill "$S3_PID" 2> /dev/null || true
+    S3_PID=
+  fi
+}
+
+# assert_manifest <reg-host> <repo> <tag>: the registry serves the tag.
+assert_manifest() {
+  local reg=$1 repo=$2 tag=$3 code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "http://${reg}/v2/${repo}/manifests/${tag}")
+  if [ "$code" != "200" ]; then
+    printf 'assert_manifest FAILED: http %s for %s/%s:%s\n' "$code" "$reg" "$repo" "$tag" >&2
+    return 1
+  fi
+}
+
+# assert_manifest_absent <reg-host> <repo> <tag>: the tag is NOT served.
+assert_manifest_absent() {
+  local reg=$1 repo=$2 tag=$3 code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "http://${reg}/v2/${repo}/manifests/${tag}")
+  if [ "$code" = "200" ]; then
+    printf 'assert_manifest_absent FAILED: manifest exists for %s/%s:%s\n' "$reg" "$repo" "$tag" >&2
+    return 1
+  fi
+}
+
+# new_e2e_scenario <name>: fresh workspace/home/etc dirs + output globals.
+new_e2e_scenario() {
+  E2E_SCEN=$1
+  local base="$E2E_TMP/$1"
+  rm -rf "$base"
+  mkdir -p "$base/workspace" "$base/home" "$base/etc"
+  # The home volume is mounted over the image's /home/drycc, whose baked
+  # ownership (1001) the mount replaces; the build script (uid 1001) must be
+  # able to create ~/.config there. On rootful agents container uid 1001 maps
+  # to host uid 1001, so the host-side chown is authoritative. On rootless
+  # dev machines world-writable is the only option (inner builds will fail
+  # there anyway; this only enables wiring debugging).
+  if [ "$(id -u)" = 0 ]; then
+    chown 1001:1001 "$base/home"
+  else
+    chmod 0777 "$base/home"
+  fi
+  E2E_WS="$base/workspace"
+  E2E_HOME="$base/home"
+  E2E_ETC="$base/etc"
+  E2E_OUT="$base/run.out"
+  E2E_RC=0
+}
+
+# prepare_etc: writes the standard /etc/imagebuilder fixture content for the
+# current scenario (buildpacks, registries.conf, auths.json).
+prepare_etc() {
+  printf 'registry.drycc.cc/drycc/buildpacks:trixie\n' > "$E2E_ETC/buildpacks"
+  printf 'unqualified-search-registries = ["%s"]\n' "$REG_HOST" > "$E2E_ETC/registries.conf"
+  printf '{\n    "auths": {\n        "%s": {\n            "auth": "ZWUyZS11c2VyOmUyZS1wYXNz"\n        }\n    }\n}\n' \
+    "$REG_HOST" > "$E2E_ETC/auths.json"
+}
+
+# run_imagebuilder [KEY=VALUE...]: runs the production image's real
+# entrypoint chain against the scenario mounts; output to $E2E_OUT, exit
+# code in $E2E_RC.
+run_imagebuilder() {
+  local args=(
+    --privileged --network host
+    -e HOME=/home/drycc -e DRYCC_UID=1001 -e DRYCC_GID=1001
+    -v "$E2E_WS:/workspace"
+    -v "$E2E_ETC:/etc/imagebuilder:ro"
+    -v "$E2E_HOME:/home/drycc"
+  )
+  if [ -e /dev/fuse ]; then
+    args+=(--device /dev/fuse)
+  fi
+  local kv
+  for kv in "$@"; do
+    args+=(-e "$kv")
+  done
+  args+=("$IMAGE")
+  E2E_RC=0
+  set +e
+  podman run --rm "${args[@]}" > "$E2E_OUT" 2>&1
+  E2E_RC=$?
+  set -e
+}
+
+# check_rootful: the suite requires a rootful podman agent (nested inner
+# builds map the image's subuid range 200000-201000; rootless outer
+# containers cannot provide it — newuidmap fails with EPERM).
+check_rootful() {
+  if [ "$(id -u)" != 0 ]; then
+    cat >&2 <<EOF
+FAIL: this suite must run as root on a rootful podman agent.
+The production image's inner podman builds map subuid range 200000-201000
+(newuidmap), which a rootless outer container cannot delegate; every inner
+build fails with "newuidmap: write to uid_map failed: Operation not
+permitted". CI runs this on the e2e agent pool (type: e2e).
+EOF
+    exit 2
+  fi
+}
+
 # run_build [KEY=VALUE...]
 #
 # Invokes the real build pipeline (prebuild -> gosu -> build, or gosu -> build
