@@ -657,9 +657,12 @@ prepare_etc() {
 # entrypoint chain against the scenario mounts; output to $E2E_OUT, exit
 # code in $E2E_RC.
 run_imagebuilder() {
+  # DRYCC_UID/DRYCC_GID are deliberately NOT passed: the image bakes them
+  # as ENV, and Builder-created Jobs run with no explicit values. Passing
+  # them here would hide a regression of that image-level default.
   local args=(
     --privileged --network host
-    -e HOME=/home/drycc -e DRYCC_UID=1001 -e DRYCC_GID=1001
+    -e HOME=/home/drycc
     -v "$E2E_WS:/workspace"
     -v "$E2E_ETC:/etc/imagebuilder:ro"
     -v "$E2E_HOME:/home/drycc"

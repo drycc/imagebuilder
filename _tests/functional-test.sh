@@ -26,6 +26,7 @@ fi
 
 SCENARIOS=(
   prebuild-drops-privileges
+  prebuild-image-default
   prebuild-mount-rshared
   prebuild-requires-drycc-uid
   build-container-default
@@ -60,6 +61,29 @@ scenario_prebuild_drops_privileges() {
   assert_eq 0 "$BUILD_RC" "prebuild exit code"
   assert_contains "uid=${DRYCC_UID}" "$E2E_TMP/$SCEN.out" "gosu dropped to uid ${DRYCC_UID}"
   assert_contains "gid=${DRYCC_GID}" "$E2E_TMP/$SCEN.out" "gosu dropped to gid ${DRYCC_GID}"
+}
+
+scenario_prebuild_image_default() {
+  # Builder-created Jobs never set DRYCC_UID/DRYCC_GID; the image must bake
+  # them as ENV so prebuild still drops privileges. Unlike run_prebuild, this
+  # subshell deliberately does NOT export them, so the only possible source
+  # is the container's initial environment (Dockerfile ENV).
+  if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
+    skip_scenario "SKIP_PREBUILD=1 (mount would fail after the guards)"
+  fi
+  new_scenario_env prebuild-image-default
+  local out="$E2E_TMP/$SCEN.out"
+  BUILD_RC=0
+  set +e
+  (
+    cd "$WORKSPACE"
+    exec /imagebuilder/prebuild id
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
+  assert_eq 0 "$BUILD_RC" "prebuild exit code with only image-provided defaults"
+  assert_contains "uid=1001" "$out" "gosu dropped to the image default uid"
+  assert_contains "gid=1001" "$out" "gosu dropped to the image default gid"
 }
 
 scenario_prebuild_mount_rshared() {

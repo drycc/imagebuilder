@@ -15,6 +15,12 @@ ARG DRYCC_UID=1001 \
 RUN groupadd drycc --gid ${DRYCC_GID} \
   && useradd drycc -u ${DRYCC_UID} -g ${DRYCC_GID} -s /bin/bash -m -d ${DRYCC_HOME_DIR}
 
+# Bake the build-time user into the runtime environment: prebuild drops
+# privileges to this UID/GID, and Builder-created Jobs never set them.
+# Referencing the ARGs keeps ENV in sync when the image is rebuilt with a
+# different user.
+ENV DRYCC_UID=${DRYCC_UID} DRYCC_GID=${DRYCC_GID}
+
 ADD . /
 
 RUN install-packages procps psmisc \

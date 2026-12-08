@@ -11,6 +11,11 @@ ARG DRYCC_UID=1001 \
 RUN groupadd drycc --gid ${DRYCC_GID} \
   && useradd drycc -u ${DRYCC_UID} -g ${DRYCC_GID} -s /bin/bash -m -d ${DRYCC_HOME_DIR}
 
+# Same contract as the production image: prebuild drops privileges to this
+# UID/GID, and callers (the L1 suite scenarios, Builder Jobs) may not set
+# them, so the defaults must come from the image itself.
+ENV DRYCC_UID=${DRYCC_UID} DRYCC_GID=${DRYCC_GID}
+
 RUN install-packages procps psmisc \
   && install-stack jq $JQ_VERSION \
   && install-stack yq $YQ_VERSION \
