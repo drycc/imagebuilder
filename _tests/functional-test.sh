@@ -47,6 +47,7 @@ SCENARIOS=(
   debug-log-level
   pack-builder-config
   buildpack-command
+  buildpack-project-buildpacks-rejected
   buildpack-clear-cache
   buildpack-verbose
   buildpack-failure
@@ -400,20 +401,22 @@ scenario_pack_builder_config() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code (default builder)"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --lifecycle-image registry.drycc.cc/drycc/buildpacks:trixie" \
-    "default builder from /etc/imagebuilder/buildpacks"
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder" \
+    "default builder uses its embedded lifecycle through trusted creator"
+  assert_call_not_contains pack "--lifecycle-image" \
+    "default builder does not fetch a separate lifecycle"
 
   new_scenario_env pack-builder-config
   copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
-  echo "registry.example.com/custom/builder:1" > /workspace/.pack-builder
+  echo "docker.io/heroku/builder:24" > /workspace/.pack-builder
   install_doubles
   run_build "DRYCC_STACK=buildpack"
-  assert_eq 0 "$BUILD_RC" "build exit code (overridden builder)"
+  assert_eq 0 "$BUILD_RC" "workspace .pack-builder is ignored"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.example.com/custom/builder:1 --lifecycle-image registry.example.com/custom/builder:1" \
-    "workspace .pack-builder overrides the default"
-  assert_contains "Using builder registry.example.com/custom/builder:1" \
-    "$E2E_TMP/$SCEN.out" "builder announced in the log"
+    "--builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder" \
+    "workspace file does not replace the platform builder"
+  assert_call_not_contains pack "docker.io/heroku/builder:24" \
+    "workspace custom builder is never read"
 }
 
 scenario_buildpack_command() {
@@ -423,13 +426,38 @@ scenario_buildpack_command() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --lifecycle-image registry.drycc.cc/drycc/buildpacks:trixie --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
     "full pack invocation line"
   assert_contains "PACK_VOLUME_KEY=testapp" "$STATE/calls-pack.log.detail" \
     "PACK_VOLUME_KEY exported for the pack volume"
   assert_contains "DOCKER_HOST=unix:///run/podman/podman.sock" "$STATE/calls-pack.log.detail" \
     "DOCKER_HOST derived from podman info"
   assert_contains "FOO=bar" "$STATE/calls-pack.log.detail" "env-file carries .build-arg"
+}
+
+scenario_buildpack_project_buildpacks_rejected() {
+  new_scenario_env buildpack-project-buildpacks-rejected
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  cat > /workspace/project.toml <<'EOF'
+[build]
+[[build.buildpacks]]
+uri = "example.com/untrusted/buildpack"
+EOF
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_not_zero "$BUILD_RC" "project.toml external buildpack is rejected"
+  assert_contains "external buildpacks in project.toml are not supported" \
+    "$E2E_TMP/$SCEN.out" "external buildpack rejection explains the contract"
+  [ ! -f "$STATE/calls-pack.log" ] || fail "pack must not run with external project buildpacks"
+
+  new_scenario_env buildpack-project-buildpacks-rejected
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  printf '[build]\nbuildpacks = []\n' > /workspace/project.toml
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "an empty project buildpack list is allowed"
+  assert_call_contains pack "--trust-builder" \
+    "empty project buildpacks retain the trusted creator path"
 }
 
 scenario_buildpack_clear_cache() {

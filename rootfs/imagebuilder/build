@@ -108,9 +108,6 @@ if [[ -n "${TAR_PATH}" ]]; then
 fi
 
 pack_builder=$(< /etc/imagebuilder/buildpacks tr -d '[:space:]')
-if [[ -f .pack-builder ]]; then
-    pack_builder=$(< .pack-builder tr -d '[:space:]')
-fi
 
 # Get registry and login
 if [[ "${DRYCC_REGISTRY_LOCATION}" == "off-cluster" ]] ; then
@@ -172,6 +169,13 @@ if [[ "${DRYCC_STACK}" == "container" ]] ; then
         podman_publish "${IMAGE_NAME}" "Dockerfile"
     fi
 else
+    if [[ -f project.toml ]]; then
+        project_buildpack_count="$(yq -p=toml '.build.buildpacks // [] | length' project.toml)"
+        if [[ "${project_buildpack_count}" -gt 0 ]]; then
+            echo "external buildpacks in project.toml are not supported" >&2
+            exit 1
+        fi
+    fi
     echo "---> Building pack"
     echo "---> Using builder ${pack_builder}"
     # podman connection
@@ -186,7 +190,7 @@ else
     image_latest_name="${image_base_name}":latest
     pack_build="pack build ${IMAGE_NAME} \
             --builder ${pack_builder} \
-            --lifecycle-image ${pack_builder} \
+            --trust-builder \
             --env DRYCC_APP=${drycc_app} \
             --docker-host ${DOCKER_HOST} \
             --previous-image ${image_latest_name} \

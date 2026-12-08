@@ -35,7 +35,7 @@ FAIL): `mount --make-rshared /` cannot succeed there, and a missing
 capability must not redden the PR gate. On this suite's reference runner the
 mount works and both scenarios run for real.
 
-## L1 scenarios (24)
+## L1 scenarios (26)
 
 | Group | Scenario | Asserts |
 |---|---|---|
@@ -58,8 +58,9 @@ mount works and both scenarios run for real.
 | registry | `registry-proxy-required` | missing `DRYCC_REGISTRY_PROXY_HOST` → immediate error, no login |
 | registry | `caddy-start-failure` | caddy down → "Process caddy failed", no login |
 | logging | `debug-log-level` | DRYCC_DEBUG keeps caddy output visible; quiet mode suppresses it (redirect applied by the script, never leaked into caddy argv); 3 rounds for stability |
-| buildpack | `pack-builder-config` | default builder from `/etc/imagebuilder/buildpacks`; `.pack-builder` overrides |
-| buildpack | `buildpack-command` | full pack argv incl. `--publish`, `:cache`, `:latest`, `DRYCC_APP`, `DOCKER_HOST`, env-file content, `PACK_VOLUME_KEY` |
+| buildpack | `pack-builder-config` | platform builder uses trusted creator without `--lifecycle-image`; workspace `.pack-builder` is ignored and never read |
+| buildpack | `buildpack-command` | full pack argv incl. trusted creator, `--publish`, `:cache`, `:latest`, `DRYCC_APP`, `DOCKER_HOST`, env-file content, `PACK_VOLUME_KEY` |
+| buildpack | `buildpack-project-buildpacks-rejected` | non-empty `build.buildpacks` in project.toml fails before pack; empty list is allowed |
 | buildpack | `buildpack-clear-cache` | `.clear-cache` → `--clear-cache` appended last |
 | buildpack | `buildpack-verbose` | `DRYCC_DEBUG` → `--verbose` |
 | buildpack | `buildpack-failure` | pack rc≠0 propagates |

@@ -27,6 +27,11 @@ Normally, in container mode, as long as there is a Dockerfile in the root direct
 
 Add an empty `.clean_cache` file, clear image's associated cache before building.
 
+Builds always use the platform builder from `/etc/imagebuilder/buildpacks` and
+its embedded lifecycle through trusted creator mode. A workspace
+`.pack-builder` file is ignored and never read. External buildpack declarations
+in `project.toml` are rejected before pack runs.
+
 ## Development
 
 The Drycc project welcomes contributions from all developers. The high level process for development matches many other open source projects. See below for an outline.

@@ -244,7 +244,8 @@ EOF
 # the local registry. The recipe was validated end-to-end (pack builder
 # create + pack build --publish) against the real pack CLI:
 #   - stack build image needs CNB_USER_ID/GROUP_ID envs AND `USER <uid>`
-#     (the lifecycle's detector refuses to run as root)
+#     (the lifecycle's detector refuses to run as root), plus a matching
+#     passwd/group record (creator looks up the uid to set HOME and USER)
 #   - buildpack API 0.12 (lifecycle 0.21 supports up to 0.12)
 #   - builder.toml order groups use `id`, not `buildpack`
 #   - launch.toml processes.command is an ARRAY in lifecycle 0.21
@@ -263,7 +264,8 @@ FROM ${REG_HOST}/library/busybox:latest
 ENV CNB_STACK_ID=drycc.e2e
 LABEL io.buildpacks.stack.id=drycc.e2e
 ENV CNB_USER_ID=1000 CNB_GROUP_ID=1000
-RUN mkdir -p /cnb && chown 1000:1000 /cnb
+RUN addgroup -g 1000 cnb && adduser -D -u 1000 -G cnb cnb \
+    && mkdir -p /cnb && chown 1000:1000 /cnb
 USER 1000
 EOF
   cat > "$cnb/stack-run.Dockerfile" <<EOF
@@ -326,9 +328,13 @@ scenario_buildpack_build() {
     "DRYCC_REGISTRY_HOST=${REG_HOST}" \
     "DRYCC_REGISTRY_USERNAME=e2e-user" \
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
-    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack:${VERSION}"
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack:${VERSION}" \
+    "DRYCC_DEBUG=1"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
   assert_not_contains "Process podman failed" "$E2E_OUT" "inner podman service started"
+  assert_contains "is trusted" "$E2E_OUT" "the platform builder uses trusted creator"
+  assert_not_contains "pack.local/lifecycle/" "$E2E_OUT" \
+    "trusted creator does not create a separate lifecycle image"
   assert_contains "e2e noop buildpack ran" "$E2E_OUT" "the fixture buildpack executed"
   assert_manifest "$REG_HOST" drycc/e2e-app-pack "$VERSION"
   assert_manifest "$REG_HOST" drycc/e2e-app-pack latest
@@ -353,6 +359,9 @@ scenario_buildpack_clear_cache() {
     "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-cc:${VERSION}" \
     "DRYCC_DEBUG=1"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_contains "is trusted" "$E2E_OUT" "clear-cache retains trusted creator"
+  assert_not_contains "pack.local/lifecycle/" "$E2E_OUT" \
+    "clear-cache does not create a separate lifecycle image"
   if ! grep -qE "Build cache .+ cleared" "$E2E_OUT"; then
     printf 'assert FAILED: no "Build cache ... cleared" line in %s\n' "$E2E_OUT" >&2
     return 1
