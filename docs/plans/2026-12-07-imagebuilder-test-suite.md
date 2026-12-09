@@ -20,7 +20,7 @@
 - The podman alias (build:11) prefixes every double invocation with `--log-level error --cgroup-manager=cgroupfs --events-backend file`.
 - All `_tests/*.sh` must pass `shellcheck` (they join `SHELL_SCRIPTS`).
 - Commit style follows repo history: conventional commits with scope, e.g. `test(functional): add buildpack scenarios`.
-- `CODENAME ?= trixie` default added to the Makefile (charts/values.yaml value; CI overrides via secret).
+- `CODENAME` and `DEV_REGISTRY` are Woodpecker-injected secrets and are required; the Makefile declares no default for either, so a missing value fails the build instead of silently selecting a base image or registry.
 - Local verification baseline: this machine has rootless podman, jq, rclone, bash; yq/pack/caddy are absent — that is fine, L1 needs none of them on the host and L2 tasks may be verified on the CI-shaped runner when a local prerequisite is missing.
 
 ## Review Focus
@@ -63,7 +63,7 @@ Orchestrator: `set -Eeuo pipefail`; source `lib.sh`; `SCENARIOS=(prebuild-drops-
 
 - [ ] **Step 4: Wire the Makefile**
 
-Add `CODENAME ?= trixie` near the top; add `check-podman` (copy controller's shape); add `podman-build-test: check-podman` building `-t ${IMAGE}.test -f rootfs/Dockerfile.test rootfs`; replace the `test-functional` placeholder body with the privileged run `podman run --privileged --rm -v ${CURDIR}:/test -w /test ${IMAGE}.test bash /test/_tests/functional-test.sh`, declaring `test-functional: podman-build-test`; append `$(wildcard _tests/*.sh)` to `SHELL_SCRIPTS`; add `test-e2e`/`test-e2e-extended` targets (referenced in Task 7's verification): `PROFILE=core bash _tests/imagebuilder-e2e.sh` / `PROFILE=extended ...`; update `.PHONY`.
+Provide no `CODENAME` or `DEV_REGISTRY` default in the Makefile: both are Woodpecker-injected secrets and required. Add `check-podman` (copy controller's shape); add `podman-build-test: check-podman` building `-t ${IMAGE}.test -f rootfs/Dockerfile.test rootfs` with `--build-arg CODENAME` and `--build-arg DEV_REGISTRY`; replace the `test-functional` placeholder body with the privileged run `podman run --privileged --rm -e DEV_REGISTRY -e CODENAME -v ${CURDIR}:/test -w /test ${IMAGE}.test bash /test/_tests/functional-test.sh` (the in-container suite derives its expected platform builder from those two variables), declaring `test-functional: podman-build-test`; append `$(wildcard _tests/*.sh)` to `SHELL_SCRIPTS`; add `test-e2e`/`test-e2e-extended` targets (referenced in Task 7's verification): `PROFILE=core bash _tests/imagebuilder-e2e.sh` / `PROFILE=extended ...`; update `.PHONY`.
 
 - [ ] **Step 5: Update `.gitignore`**
 
@@ -90,7 +90,7 @@ git commit -m "test(functional): add test image and L1 harness skeleton"
 - Modify: `_tests/lib.sh` (doubles factory)
 - Modify: `_tests/functional-test.sh` (scenarios, registry)
 - Create: `_tests/fixtures/apps/container-default/Dockerfile`
-- Create: `_tests/fixtures/etc/buildpacks`, `_tests/fixtures/etc/registries.conf`, `_tests/fixtures/etc/auths.json`
+- Create: `_tests/fixtures/etc/registries.conf`, `_tests/fixtures/etc/auths.json`
 
 **Interfaces:**
 - Consumes: Task 1's orchestrator, globals, `new_scenario_env`, `run_prebuild`.
@@ -107,7 +107,7 @@ git commit -m "test(functional): add test image and L1 harness skeleton"
 
 - [ ] **Step 1: Write the fixtures**
 
-`_tests/fixtures/apps/container-default/Dockerfile`: `FROM registry.example.com:5000/library/busybox` + `RUN touch /ok` + `CMD ["/bin/true"]` (never executed; the double only logs). `_tests/fixtures/etc/buildpacks`: one line `registry.drycc.cc/drycc/buildpacks:trixie`. `registries.conf`: `unqualified-search-registries = ["registry.example.com:5000"]`. `auths.json`: minimal `{"auths": {"registry.example.com:5000": {"auth": "ZWUyZS11c2VyOmUyZS1wYXNz"}}}` (base64 of `e2e-user:e2e-pass`).
+`_tests/fixtures/apps/container-default/Dockerfile`: `FROM registry.example.com:5000/library/busybox` + `RUN touch /ok` + `CMD ["/bin/true"]` (never executed; the double only logs). `registries.conf`: `unqualified-search-registries = ["registry.example.com:5000"]`. `auths.json`: minimal `{"auths": {"registry.example.com:5000": {"auth": "ZWUyZS11c2VyOmUyZS1wYXNz"}}}` (base64 of `e2e-user:e2e-pass`).
 
 - [ ] **Step 2: Implement `install_doubles` and `run_build` in lib.sh; register scenarios in functional-test.sh**
 

@@ -636,12 +636,15 @@ new_e2e_scenario() {
 }
 
 # prepare_etc: writes the standard /etc/imagebuilder fixture content for the
-# current scenario (buildpacks, registries.conf, auths.json). The e2e
+# current scenario (buildpacks, registries.conf, auths.json). The buildpacks
+# entry mirrors the platform builder baked into the image at build time,
+# ${DEV_REGISTRY}/drycc/buildpacks:${CODENAME} — both are Woodpecker-injected
+# and required; the e2e orchestrator guards and exports them. The e2e
 # registry is plain HTTP, so registries.conf marks it insecure — the inner
 # podman pulls (busybox base, CNB builder) and the login/push path depend
 # on it.
 prepare_etc() {
-  printf 'registry.drycc.cc/drycc/buildpacks:trixie\n' > "$E2E_ETC/buildpacks"
+  printf '%s/drycc/buildpacks:%s\n' "$DEV_REGISTRY" "$CODENAME" > "$E2E_ETC/buildpacks"
   {
     printf 'unqualified-search-registries = ["%s"]\n' "$REG_HOST"
     printf '\n[[registry]]\n'

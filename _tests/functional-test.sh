@@ -10,11 +10,27 @@
 #
 # Environment:
 #   SKIP_PREBUILD=1   force the degraded (no prebuild mount) path
+#   DEV_REGISTRY      build registry injected by Woodpecker (required; the
+#                     expected platform builder derives from it)
+#   CODENAME          base image codename injected by Woodpecker (required)
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib.sh"
+
+# CODENAME and DEV_REGISTRY are injected by Woodpecker from secrets and
+# passed into the test container by `make test-functional`. They select the
+# base image the test image is built from and the platform builder baked
+# into /etc/imagebuilder/buildpacks, so the expected builder reference below
+# derives from them. A default here would silently assert against a builder
+# that was never built.
+: "${DEV_REGISTRY:?DEV_REGISTRY must be set by Woodpecker; no default is allowed}"
+: "${CODENAME:?CODENAME must be set by Woodpecker; no default is allowed}"
+
+# The platform builder baked into /etc/imagebuilder/buildpacks by
+# rootfs/Dockerfile.test at image build time.
+PLATFORM_BUILDER="${DEV_REGISTRY}/drycc/buildpacks:${CODENAME}"
 
 # Activate installed stacks (jq/yq/gosu) exactly as the production entrypoint
 # does; a no-op outside the container. Redirected: some stack profile.d
@@ -401,7 +417,7 @@ scenario_pack_builder_config() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code (default builder)"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder" \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder" \
     "default builder uses its embedded lifecycle through trusted creator"
   assert_call_not_contains pack "--lifecycle-image" \
     "default builder does not fetch a separate lifecycle"
@@ -413,7 +429,7 @@ scenario_pack_builder_config() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "workspace .pack-builder is ignored"
   assert_call_contains pack \
-    "--builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder" \
+    "--builder ${PLATFORM_BUILDER} --trust-builder" \
     "workspace file does not replace the platform builder"
   assert_call_not_contains pack "docker.io/heroku/builder:24" \
     "workspace custom builder is never read"
@@ -426,7 +442,7 @@ scenario_buildpack_command() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
+    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
     "full pack invocation line"
   assert_contains "PACK_VOLUME_KEY=testapp" "$STATE/calls-pack.log.detail" \
     "PACK_VOLUME_KEY exported for the pack volume"

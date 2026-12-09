@@ -1,7 +1,6 @@
 SHORT_NAME ?= imagebuilder
 DRYCC_REGISTRY ?= ${DEV_REGISTRY}
 PLATFORM ?= linux/amd64,linux/arm64
-CODENAME ?= trixie
 
 export GO15VENDOREXPERIMENT=1
 
@@ -30,7 +29,7 @@ build:
 	@echo Nothing to do.
 
 podman-build:
-	podman build ${CONTAINER_BUILD_FLAGS} --build-arg CODENAME=${CODENAME} -t ${IMAGE} -f rootfs/Dockerfile rootfs
+	podman build ${CONTAINER_BUILD_FLAGS} --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} -t ${IMAGE} -f rootfs/Dockerfile rootfs
 	podman tag ${IMAGE} ${MUTABLE_IMAGE}
 
 deploy: podman-build podman-push
@@ -64,10 +63,10 @@ test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)
 
 podman-build-test: check-podman
-	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE}.test -f rootfs/Dockerfile.test rootfs
+	podman build --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} -t ${IMAGE}.test -f rootfs/Dockerfile.test rootfs
 
 test-functional: podman-build-test
-	podman run --privileged --rm -e SKIP_PREBUILD -v ${CURDIR}:/test -w /test ${IMAGE}.test bash /test/_tests/functional-test.sh
+	podman run --privileged --rm -e SKIP_PREBUILD -e DEV_REGISTRY=${DEV_REGISTRY} -e CODENAME=${CODENAME} -v ${CURDIR}:/test -w /test ${IMAGE}.test bash /test/_tests/functional-test.sh
 
 test-e2e:
 	PROFILE=core bash _tests/imagebuilder-e2e.sh
