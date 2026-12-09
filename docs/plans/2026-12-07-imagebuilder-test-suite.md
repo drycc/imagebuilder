@@ -16,7 +16,7 @@
 - Controller conventions: orchestrators own `set -Eeuo pipefail`; `lib.sh` never enables `set -e`; CLI supports `--list` / `--only <name>`; env vars `PROFILE`, `E2E_ONLY`, `E2E_KEEP`; colored `log`/`warn`/`fail`.
 - Test image: `FROM registry.drycc.cc/drycc/base:${CODENAME}`, adds only `install-packages procps psmisc` and `install-stack` of jq `1.8.2`, yq `4.54.1`, gosu `1.20` (versions copied from prod `rootfs/Dockerfile`). Creates `drycc` user uid/gid 1001 with subuid/subgid `200000-201000`.
 - The build script reads `/etc/imagebuilder/buildpacks` **unconditionally** (build:107) and copies `/opt/drycc/podman/etc/containers/*` (build:81, glob must match). Every test environment provides both: the test image bakes defaults; L2 mounts fixtures; scenarios may overwrite as root.
-- `build` runs as uid 1001 via gosu; gosu does not reset `HOME`, so the harness sets `HOME` per scenario to a dir owned by 1001. `DRYCC_UID=1001`, `DRYCC_GID=1001` always set.
+- `build` runs as uid 1001 via gosu; gosu does not reset `HOME`, so the harness sets `HOME` per scenario to a dir owned by 1001. `DRYCC_UID=1001` and `DRYCC_GID=1001` are set except in `prebuild-image-default`, which deliberately relies on the image's ENV defaults.
 - The podman alias (build:11) prefixes every double invocation with `--log-level error --cgroup-manager=cgroupfs --events-backend file`.
 - All `_tests/*.sh` must pass `shellcheck` (they join `SHELL_SCRIPTS`).
 - Commit style follows repo history: conventional commits with scope, e.g. `test(functional): add buildpack scenarios`.
@@ -29,7 +29,7 @@ The "software" here is the test suite itself. Failure modes most likely to bite 
 
 1. **False-pass scenarios** — a scenario that asserts nothing meaningful turns the suite green while the product regresses. Every scenario asserts the build exit code AND at least one positive fact (a specific line in a calls log / a file's content). Task 6 proves assertions bite by flipping one and requiring the suite to fail.
 2. **Doubles drift from real CLIs** — L1 accepts an argv the real CLI rejects. Every double path (podman login/build/push, caddy proxy, rclone copyto, pack) has an L2 scenario exercising the real CLI on the same script path; the mapping table lives in `_tests/README.md` (Task 10).
-3. **Non-privileged runner turns PRs red** — Task 1 includes a forced `SKIP_PREBUILD=1` run proving all scenarios pass with the two prebuild scenarios skipped, never failed.
+3. **Non-privileged runner turns PRs red** — Task 1 includes a forced `SKIP_PREBUILD=1` run proving all scenarios pass with the three privilege-dependent prebuild scenarios skipped, never failed.
 4. **Host port collisions in L2** (`--network host`, caddy binds host ports, registry on 127.0.0.1) — the harness allocates free ports with a probe; Task 8 runs multiple host-network scenarios back-to-back in the core profile, proving port hygiene.
 5. **Background-process/assert races** — caddy and the podman service run as background jobs while the harness reads logs. The sleep double sleeps 0.2 s for real; the caddy double writes a marker file after printing; scenario `debug-log-level` (Task 4) waits for the marker before reading the log and is run three times to prove stability.
 
@@ -59,7 +59,7 @@ Helpers listed in Interfaces, controller style (no `set -e`, colored output, `fa
 
 - [ ] **Step 3: Write `_tests/functional-test.sh`**
 
-Orchestrator: `set -Eeuo pipefail`; source `lib.sh`; `SCENARIOS=(prebuild-drops-privileges prebuild-mount-rshared)`; `--list` prints one name per line; `--only <name>` selects; each scenario runs in a subshell, failures counted; summary line `N passed, M skipped, K failed`; exit with K. Also: PATH assembly for the in-container run — source every `/opt/drycc/*/profile.d/*.sh` found (mimics `init-stack`), then prepend `$DOUBLES` (empty for now; Task 2 installs doubles there). `scenario_prebuild_drops_privileges`: `run_prebuild id` → assert `BUILD_RC` 0 and `$SCEN.out` contains `uid=1001`; SKIP (not FAIL) when `SKIP_PREBUILD=1` (mount would fail first). `scenario_prebuild_mount_rshared`: SKIP when probe fails; otherwise `run_prebuild true` → assert `BUILD_RC` 0. Print the SKIP reason with `warn`.
+Orchestrator: `set -Eeuo pipefail`; source `lib.sh`; `SCENARIOS=(prebuild-drops-privileges prebuild-image-default prebuild-mount-rshared prebuild-requires-drycc-uid)`; `--list` prints one name per line; `--only <name>` selects; each scenario runs in a subshell, failures counted; summary line `N passed, M skipped, K failed`; exit with K. Also: PATH assembly for the in-container run — source every `/opt/drycc/*/profile.d/*.sh` found (mimics `init-stack`), then prepend `$DOUBLES` (empty for now; Task 2 installs doubles there). `scenario_prebuild_drops_privileges`: `run_prebuild id` → assert `BUILD_RC` 0 and `$SCEN.out` contains `uid=1001`; SKIP (not FAIL) when `SKIP_PREBUILD=1` (mount would fail first). `scenario_prebuild_image_default`: do not export the UID/GID from the harness and prove the image defaults still produce uid/gid 1001. `scenario_prebuild_mount_rshared`: SKIP when probe fails; otherwise `run_prebuild true` → assert `BUILD_RC` 0. `scenario_prebuild_requires_drycc_uid`: independently unset each variable and assert a specific fail-fast error before the mount. Print SKIP reasons with `warn`.
 
 - [ ] **Step 4: Wire the Makefile**
 
@@ -72,10 +72,10 @@ Add `_tests/.artifacts/` (L1 writes per-scenario logs and copies of state there 
 - [ ] **Step 6: Build and run, verify both paths**
 
 Run: `DEV_REGISTRY=registry.drycc.cc make podman-build-test` — expect a successful build (first build pulls the base and stacks; several minutes).
-Run: `make test-functional` — expect: on this rootless-podman machine either full PASS or the two prebuild scenarios SKIP via the probe (mount denied under rootless), exit 0, summary line printed.
-Run: `SKIP_PREBUILD=1 make test-functional` — expect the SKIP path taken deterministically: 0 failed, 2 skipped (proves Review Focus #3).
+Run: `make test-functional` — expect: on this rootless-podman machine either full PASS or the three privilege-dependent prebuild scenarios SKIP via the probe (mount denied under rootless), exit 0, summary line printed.
+Run: `SKIP_PREBUILD=1 make test-functional` — expect the SKIP path taken deterministically: 0 failed, 3 skipped (proves Review Focus #3).
 Run: `make test-style` — shellcheck passes including the two new `_tests/*.sh` (needs `DEV_REGISTRY` for the go-dev image).
-Run: `_tests/functional-test.sh --list` directly on the host — prints both scenario names (smoke of the CLI; the script must be runnable far enough to list without the container).
+Run: `_tests/functional-test.sh --list` directly on the host — prints all four scenario names (smoke of the CLI; the script must be runnable far enough to list without the container).
 
 - [ ] **Step 7: Commit**
 
@@ -207,15 +207,16 @@ git commit -m "test(functional): add caddy double and registry branch scenarios"
 
 - [ ] **Step 1: Add scenarios**
 
-- `pack-builder-config`: default builder — `calls-pack.log` invocation line contains `--builder registry.drycc.cc/drycc/buildpacks:trixie --lifecycle-image registry.drycc.cc/drycc/buildpacks:trixie`; then with a workspace `.pack-builder` containing `registry.example.com/custom/builder:1` → the same line uses the override.
-- `buildpack-command`: full invocation line equals (token order per build:183-194): `pack build $IMAGE_NAME --builder <builder> --lifecycle-image <builder> --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file <home>/.config/build-arg --network host` (assert with a normalized comparison: extract the invocation line, replace the env-file path prefix with a placeholder, compare to the expected string); log contains `PACK_VOLUME_KEY=testapp` and `DOCKER_HOST=unix:///run/podman/podman.sock` (proves the `podman info` double fed `DOCKER_HOST`); env-file dump contains `FOO=bar`; rc 0.
+- `pack-builder-config`: the platform builder uses trusted creator mode — `calls-pack.log` contains `--builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder` and never `--lifecycle-image`; a workspace `.pack-builder` containing `registry.example.com/custom/builder:1` is ignored and never replaces the platform builder.
+- `buildpack-command`: full invocation line equals (token order per build): `pack build $IMAGE_NAME --builder <builder> --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file <home>/.config/build-arg --network host`; log contains `PACK_VOLUME_KEY=testapp` and `DOCKER_HOST=unix:///run/podman/podman.sock` (proves the `podman info` double fed `DOCKER_HOST`); env-file dump contains `FOO=bar`; rc 0.
+- `buildpack-project-buildpacks-rejected`: a non-empty `build.buildpacks` list in `project.toml` fails before pack with `external buildpacks in project.toml are not supported`; an empty list retains the trusted creator path.
 - `buildpack-clear-cache`: workspace with `.clear-cache` → invocation line ends with `--clear-cache`.
 - `buildpack-verbose`: `DRYCC_DEBUG=1` → line ends with `--verbose`; without it, absent.
 - `buildpack-failure`: `rc-pack=1` → `BUILD_RC` nonzero; rc-pack absent in the sibling run → 0.
 
 - [ ] **Step 2: Run and verify**
 
-Run: `make test-functional` — all 23 scenarios (design §8.2 table) present and PASS; `_tests/functional-test.sh --list | wc -l` prints `23`. Cross-check the list against the design's scenario table — every row must appear.
+Run: `make test-functional` — all 26 scenarios (design §8.2 table) present and PASS; `_tests/functional-test.sh --list | wc -l` prints `26`. Cross-check the list against the design's scenario table — every row must appear.
 
 - [ ] **Step 3: Commit**
 
@@ -241,7 +242,7 @@ As described in Interfaces. The self-check must restore the flipped operand (env
 
 - [ ] **Step 2: Write `_tests/README.md` (L1 sections)**
 
-Controller `_tests/README.md` style: Usage (`make test-functional`, `--list`, `--only`, `SKIP_PREBUILD=1`), the 23-scenario table grouped as in the design, the doubles protocol and state-file conventions (a maintained contract for future scenarios), the known limitation about whitespace in build-arg values, and the L1↔L2 coverage mapping stub (to be completed in Task 10).
+Controller `_tests/README.md` style: Usage (`make test-functional`, `--list`, `--only`, `SKIP_PREBUILD=1`), the 26-scenario table grouped as in the design, the doubles protocol and state-file conventions (a maintained contract for future scenarios), the known limitation about whitespace in build-arg values, and the L1↔L2 coverage mapping stub (to be completed in Task 10).
 
 - [ ] **Step 3: Verify**
 
@@ -358,7 +359,7 @@ Add L2 usage (profiles, `E2E_ONLY`, `E2E_KEEP`, env table: `PROFILE`, `E2E_ONLY`
 
 - [ ] **Step 4: Final verification sweep**
 
-Run: `make test-style && make test-functional` — clean, exit 0. Run: `_tests/functional-test.sh --list | wc -l` → `23`. Run: `bash _tests/functional-test.sh --self-check` → both phases behave. Validate YAML: `python3 -c "import yaml,sys; yaml.safe_load(open('.woodpecker/e2e-linux.yml')); yaml.safe_load(open('.woodpecker/test-linux.yml'))"` (or any available YAML parser). Set the design doc's Status line to `Implemented`.
+Run: `make test-style && make test-functional` — clean, exit 0. Run: `_tests/functional-test.sh --list | wc -l` → `26`. Run: `bash _tests/functional-test.sh --self-check` → both phases behave. Validate YAML: `python3 -c "import yaml,sys; yaml.safe_load(open('.woodpecker/e2e-linux.yml')); yaml.safe_load(open('.woodpecker/test-linux.yml'))"` (or any available YAML parser). Set the design doc's Status line to `Implemented`.
 
 - [ ] **Step 5: Commit**
 

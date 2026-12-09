@@ -30,16 +30,19 @@ bash _tests/functional-test.sh --self-check
 (must pass), then flips one expectation via `SELF_CHECK_BREAK` (the suite
 must go red). CI does not run it; it is a harness maintenance tool.
 
-On unprivileged runners the two prebuild scenarios report **SKIP** (not
-FAIL): `mount --make-rshared /` cannot succeed there, and a missing
-capability must not redden the PR gate. On this suite's reference runner the
-mount works and both scenarios run for real.
+On unprivileged runners the three privilege-dependent prebuild scenarios
+(`prebuild-drops-privileges`, `prebuild-image-default`, and
+`prebuild-mount-rshared`) report **SKIP** (not FAIL):
+`mount --make-rshared /` cannot succeed there, and a missing capability must
+not redden the PR gate. On this suite's reference runner the mount works and
+all three scenarios run for real.
 
 ## L1 scenarios (26)
 
 | Group | Scenario | Asserts |
 |---|---|---|
 | prebuild | `prebuild-drops-privileges` | prebuild drops to uid/gid 1001 via gosu |
+| prebuild | `prebuild-image-default` | image-provided `DRYCC_UID`/`DRYCC_GID` defaults drop to uid/gid 1001 without harness env |
 | prebuild | `prebuild-mount-rshared` | `mount --make-rshared /` succeeds |
 | prebuild | `prebuild-requires-drycc-uid` | missing `DRYCC_UID`/`DRYCC_GID` → loud fail-fast (env guards run before the mount, so no privilege needed) |
 | container | `build-container-default` | call order version→service→login→build→push; argv of each; reexec retry visible |

@@ -186,8 +186,9 @@ fixtures written per scenario by the harness running as root) and
 **Invocation:** `podman run --privileged --rm -v $REPO:/test -w /test
 ${IMAGE}.test bash /test/_tests/functional-test.sh`. If `mount
 --make-rshared /` fails at runtime (runner without privileged support), the
-harness sets `SKIP_PREBUILD=1`: the two prebuild scenarios report SKIP and
-`build` is invoked directly through `gosu` with `HOME` preset. The pipeline
+harness sets `SKIP_PREBUILD=1`: the three privilege-dependent prebuild
+scenarios report SKIP and `build` is invoked directly through `gosu` with
+`HOME` preset. The pipeline
 never goes red for a capability the runner lacks; privileged-capable
 runners get full coverage.
 
@@ -210,33 +211,36 @@ Real tools inside the container: bash, yq, jq, gosu, mount, tar, awk, find,
 grep, install. `get_object` runs as the real script against the rclone
 double.
 
-**Scenarios (L1, ~23):**
+**Scenarios (L1, 26):**
 
 | # | Scenario | Asserts |
 |---|---|---|
-| 1 | `prebuild-drops-privileges` | `prebuild id` → uid 1001; `/workspace` chowned to 1001 |
-| 2 | `prebuild-mount-rshared` | `mount --make-rshared /` succeeded (privileged runner) |
-| 3 | `get-object-success` | rclone config from `DRYCC_STORAGE_*` env; no retry; `copyto` with bucket/TAR_PATH |
-| 4 | `get-object-waits-for-storage` | `lsd` fails → waiting message + `sleep 9` + copyto still runs |
+| 1 | `prebuild-drops-privileges` | `prebuild id` → uid/gid 1001 through gosu |
+| 2 | `prebuild-image-default` | image-provided `DRYCC_UID`/`DRYCC_GID` defaults drop to uid/gid 1001 without harness env |
+| 3 | `prebuild-mount-rshared` | `mount --make-rshared /` succeeded (privileged runner) |
+| 4 | `prebuild-requires-drycc-uid` | missing `DRYCC_UID` or `DRYCC_GID` fails before mounting with a specific error |
 | 5 | `build-container-default` | off-cluster login (creds, host, `--tls-verify=false`); `podman build . -f Dockerfile --tag $IMAGE_NAME --network host`; push; `system service` started |
-| 6 | `build-container-build-arg` | `.build-arg` lines become `--build-arg k=v` on the build |
-| 7 | `build-container-multi-ptype` | `.drycc` with web+worker → images `$IMAGE_NAME` and `$IMAGE_NAME-worker`; ptype build args parsed from yaml `build.arg`; default build skipped |
-| 8 | `build-container-dockerfile-key` | yaml `build.docker` → `-f <custom>` |
-| 9 | `build-container-failure` | build rc≠0 → script exits nonzero; push never called |
-| 10 | `build-container-skip-existing` | `images -q` non-empty, no `.drycc` → no build at all |
-| 11 | `registry-oncluster-proxy` | caddy started `--from :PORT --to HOST`; login to proxy host:port |
-| 12 | `registry-proxy-required` | on-cluster without `DRYCC_REGISTRY_PROXY_HOST` → immediate error exit |
-| 13 | `caddy-start-failure` | no `proc-caddy` state → exit 1 (fast via sleep double) |
-| 14 | `podman-service-wait` | `system service --time 0` invoked; podman proc state present → proceeds; absent → exit 1 |
-| 15 | `tar-fetch-extract` | `TAR_PATH` → copyto fetched fixture; real tar extracted into `/workspace`; `TAR_PATH` unset → no fetch |
-| 16 | `registries-config` | `registries.conf` installed to `~/.config/containers/`; `auths.json` → `~/.docker/config.json` (`REGISTRY_AUTH_FILE` exported); containers dir copied |
-| 17 | `pack-builder-config` | default builder from `/etc/imagebuilder/buildpacks`; `.pack-builder` file overrides |
-| 18 | `buildpack-command` | full pack argv: `--builder`, `--lifecycle-image`, `--publish`, `--cache-image <base>:cache`, `--tag <base>:latest`, `--env DRYCC_APP=<app>`, `--docker-host $DOCKER_HOST` (from `podman info`), `--env-file` with `.build-arg` contents, `--network host`, `--default-process web`, `--previous-image :latest`; `PACK_VOLUME_KEY=<app>` exported |
-| 19 | `buildpack-clear-cache` | `.clear-cache` → `--clear-cache` |
-| 20 | `buildpack-verbose` | `DRYCC_DEBUG` set → `--verbose` |
-| 21 | `buildpack-failure` | pack rc≠0 → nonzero exit |
-| 22 | `debug-log-level` | with `DRYCC_DEBUG`, caddy double's stdout is visible in the build log (not redirected); without, absent |
-| 23 | `exit-trap-cleanup` | normal and failing exits both `pkill -15 caddy` + `pkill -15 podman` |
+| 6 | `build-container-failure` | build rc≠0 → script exits nonzero; push never called |
+| 7 | `build-container-skip-existing` | `images -q` non-empty, no `.drycc` → no build at all |
+| 8 | `podman-service-wait` | `system service --time 0` invoked; podman proc state present → proceeds; absent → exit 1 |
+| 9 | `registries-config` | `registries.conf` installed to `~/.config/containers/`; `auths.json` → `~/.docker/config.json` (`REGISTRY_AUTH_FILE` exported); containers dir copied |
+| 10 | `exit-trap-cleanup` | normal and failing exits both `pkill -15 caddy` + `pkill -15 podman` |
+| 11 | `build-container-buildarg` | `.build-arg` lines become `--build-arg k=v` on the build |
+| 12 | `build-container-multiptype` | `.drycc` with web+worker → images `$IMAGE_NAME` and `$IMAGE_NAME-worker`; ptype build args parsed from yaml `build.arg`; default build skipped |
+| 13 | `build-container-dockerfile-key` | yaml `build.docker` → `-f <custom>` |
+| 14 | `get-object-success` | rclone config from `DRYCC_STORAGE_*` env; no retry; `copyto` with bucket/TAR_PATH |
+| 15 | `get-object-waits-for-storage` | `lsd` fails → waiting message + `sleep 9` + copyto still runs |
+| 16 | `tar-fetch-extract` | `TAR_PATH` → copyto fetched fixture; real tar extracted into `/workspace`; `TAR_PATH` unset → no fetch |
+| 17 | `registry-oncluster-proxy` | caddy started `--from :PORT --to HOST`; login to proxy host:port |
+| 18 | `registry-proxy-required` | on-cluster without `DRYCC_REGISTRY_PROXY_HOST` → immediate error exit |
+| 19 | `caddy-start-failure` | no `proc-caddy` state → exit 1 (fast via sleep double) |
+| 20 | `debug-log-level` | with `DRYCC_DEBUG`, caddy double's stdout is visible in the build log (not redirected); without, absent; three rounds |
+| 21 | `pack-builder-config` | platform builder from `/etc/imagebuilder/buildpacks` uses `--trust-builder` without `--lifecycle-image`; workspace `.pack-builder` is ignored |
+| 22 | `buildpack-command` | full pack argv: `--builder`, `--trust-builder`, `--publish`, `--cache-image <base>:cache`, `--tag <base>:latest`, `--env DRYCC_APP=<app>`, `--docker-host $DOCKER_HOST` (from `podman info`), `--env-file` with `.build-arg` contents, `--network host`, `--default-process web`, `--previous-image :latest`; `PACK_VOLUME_KEY=<app>` exported |
+| 23 | `buildpack-project-buildpacks-rejected` | non-empty `build.buildpacks` in `project.toml` fails before pack; an empty list is allowed |
+| 24 | `buildpack-clear-cache` | `.clear-cache` → `--clear-cache` |
+| 25 | `buildpack-verbose` | `DRYCC_DEBUG` set → `--verbose` |
+| 26 | `buildpack-failure` | pack rc≠0 → nonzero exit |
 
 Known limitation (documented, not tested as supported): `build_arg` values
 containing whitespace are word-split by the `for ... in $(< envfile)` loop;
