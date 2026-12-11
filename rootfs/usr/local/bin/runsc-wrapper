@@ -3,7 +3,7 @@
 #
 # podman's containers.conf `runtime` key accepts only a name or an absolute
 # path (the [runtimes] table with per-runtime args is gone in podman 5.x), so
-# the two flags runsc needs here are baked in via this wrapper:
+# the flags runsc needs here are baked in via this wrapper:
 #
 #   --overlay2=none    buildah reads each RUN step's diff from the host-side
 #                      rootfs after the container exits. runsc's default
@@ -14,4 +14,8 @@
 #   --ignore-cgroups   the rootless build user cannot write the host cgroup
 #                      hierarchy; runsc treats that as fatal where crun is
 #                      lenient. Pod-level limits still apply.
-exec /opt/drycc/gvisor/bin/runsc --overlay2=none --ignore-cgroups "$@"
+#   --network=host     runsc defaults to its own netstack, which has no usable
+#                      interface in this nested/rootless setup, leaving builds
+#                      without network (DNS resolution and egress fail). Build
+#                      steps already use --network host; pin the sandbox to it.
+exec /opt/drycc/gvisor/bin/runsc --network=host --overlay2=none --ignore-cgroups "$@"
