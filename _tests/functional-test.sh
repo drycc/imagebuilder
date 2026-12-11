@@ -47,6 +47,7 @@ SCENARIOS=(
   prebuild-mount-rshared
   prebuild-requires-drycc-uid
   build-container-default
+  build-container-oci-isolation
   build-container-failure
   build-container-skip-existing
   podman-service-wait
@@ -168,6 +169,17 @@ scenario_build_container_default() {
     "push after build"
   assert_contains "podman version 99.0" "$E2E_TMP/$SCEN.out" "reexec retry visible"
   assert_not_contains "failed" "$E2E_TMP/$SCEN.out" "no failure text"
+}
+
+scenario_build_container_oci_isolation() {
+  new_scenario_env build-container-oci-isolation
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  # Every RUN step must go through the OCI runtime (runsc), not buildah's
+  # default chroot isolation, so untrusted code lands in the sandbox.
+  assert_call_contains podman "--isolation=oci" "RUN steps go through the OCI runtime"
 }
 
 scenario_build_container_failure() {

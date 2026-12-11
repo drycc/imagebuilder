@@ -74,6 +74,10 @@ function podman_publish {
             fi
         done < "${ptype_envfile}"
     fi
+    # Route every RUN step through the OCI runtime (the gVisor wrapper from
+    # podman-setup) instead of buildah's default chroot isolation. Kept after
+    # the build-args so the flag does not split the --network host sequence.
+    cmd+=(--isolation=oci)
     run_scrubbed "${cmd[@]}"
     run_scrubbed podman push "${image}" --tls-verify=false
 }
