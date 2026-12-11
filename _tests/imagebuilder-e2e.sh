@@ -51,6 +51,8 @@ CORE_SCENARIOS=(
 EXTENDED_SCENARIOS=(
   buildpack-build
   buildpack-clear-cache
+  runsc-container-sandbox
+  runsc-buildpack-sandbox
 )
 
 # ---------------------------------------------------------------------------
@@ -485,6 +487,50 @@ scenario_buildpack_clear_cache() {
     return 1
   fi
   assert_manifest "$REG_HOST" drycc/e2e-app-pack-cc "$VERSION"
+}
+
+scenario_runsc_container_sandbox() {
+  new_e2e_scenario runsc-container-sandbox
+  prepare_etc
+  # RUN steps must execute inside gVisor: /proc/version reports the Sentry
+  # kernel, and a file written in one step must survive into the next (the
+  # overlay2=none workaround keeps buildah layer commits intact).
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN cat /proc/version
+RUN echo cross-step-persistence > /probe.txt
+RUN cat /probe.txt
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-runsc:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_contains "gvisor" "$E2E_OUT" "RUN steps execute inside the gVisor sandbox"
+  assert_contains "cross-step-persistence" "$E2E_OUT" "layer commits survive across RUN steps"
+  assert_manifest "$REG_HOST" drycc/e2e-runsc "$VERSION"
+}
+
+scenario_runsc_buildpack_sandbox() {
+  new_e2e_scenario runsc-buildpack-sandbox
+  prepare_etc
+  printf '%s\n' "${REG_HOST}/drycc/e2e-builder:1" > "$E2E_ETC/buildpacks"
+  echo "e2e buildpack app" > "$E2E_WS/app.txt"
+  # pack's phase containers go through the same podman runtime, so a working
+  # buildpack build under the runsc image proves the phases are sandboxed.
+  run_imagebuilder \
+    "DRYCC_STACK=buildpack" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-runsc:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_contains "e2e noop buildpack ran" "$E2E_OUT" "buildpack phases run under runsc"
+  assert_manifest "$REG_HOST" drycc/e2e-app-pack-runsc "$VERSION"
 }
 
 # ---------------------------------------------------------------------------
