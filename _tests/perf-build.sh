@@ -49,8 +49,8 @@ EOF
 
   cat > "$WORK/make/Dockerfile" <<'EOF'
 FROM gcc:13
-RUN for i in $(seq 1 60); do printf 'int f%d(){return %d;}\n' "$i" "$i" > /tmp/m$i.c; done
-RUN for f in /tmp/m*.c; do gcc -c "$f" -o "${f%.c}.o"; done
+RUN mkdir -p /work && for i in $(seq 1 60); do printf 'int f%d(){return %d;}\n' "$i" "$i" > /work/m$i.c; done
+RUN for f in /work/m*.c; do gcc -c "$f" -o "${f%.c}.o"; done
 EOF
 }
 
