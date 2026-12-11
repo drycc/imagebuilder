@@ -29,6 +29,7 @@ RUN install-packages procps psmisc \
   && printf '%s/drycc/buildpacks:%s\n' "${DEV_REGISTRY}" "${CODENAME}" > /etc/imagebuilder/buildpacks \
   && printf '%s/drycc/lifecycle:%s\n' "${DEV_REGISTRY}" "${CODENAME}" > /etc/imagebuilder/lifecycle \
   && printf 'unqualified-search-registries = ["%s"]\n' "${DEV_REGISTRY}" > /opt/drycc/podman/etc/containers/registries.conf \
+  && printf '[containers]\nnetns="private"\n\n[engine]\nruntime="/opt/drycc/podman/bin/crun"\nconmon_path=["/opt/drycc/podman/libexec/podman/conmon"]\n' > /opt/drycc/podman/etc/containers/containers.conf \
   && chown -R ${DRYCC_UID}:${DRYCC_GID} ${DRYCC_HOME_DIR} \
   && rm -rf \
       /usr/share/doc \

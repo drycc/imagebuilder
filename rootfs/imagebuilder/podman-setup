@@ -12,17 +12,21 @@ CONTAINERS_CONFIG_DIR="${HOME}"/.config/containers
 mkdir -p "${CONTAINERS_CONFIG_DIR}"
 from_registries_file="/etc/imagebuilder/registries.conf"
 cp -rf /opt/drycc/podman/etc/containers/* "${CONTAINERS_CONFIG_DIR}"
-# Route nested build containers through gVisor. The stack ships a full
-# containers.conf (conmon_path, helper_binaries_dir, network), so rewrite only
-# the runtime value to keep those; where no stack config exists (minimal test
-# image), create a minimal one instead of failing the copy.
-if [ -f "${CONTAINERS_CONFIG_DIR}/containers.conf" ]; then
-    sed -i -E 's|^runtime[[:space:]]*=.*|runtime = "/usr/local/bin/runsc-wrapper"|' \
-        "${CONTAINERS_CONFIG_DIR}/containers.conf"
-else
-    printf '[engine]\nruntime = "/usr/local/bin/runsc-wrapper"\n' \
-        > "${CONTAINERS_CONFIG_DIR}/containers.conf"
-fi
+# Route nested build containers through gVisor. Rewrite the runtime key in the
+# stack's containers.conf in place so conmon_path/helper/network settings
+# survive. Tolerate leading whitespace, a missing key, and a missing file, then
+# fail closed: an untrusted build must never silently fall back to crun.
+conf="${CONTAINERS_CONFIG_DIR}/containers.conf"
+touch "${conf}"
+sed -i -E 's|^[[:space:]]*runtime[[:space:]]*=.*|runtime = "/usr/local/bin/runsc-wrapper"|' "${conf}"
+# No active runtime key (absent, or present only as a comment): append one.
+grep -qE '^[[:space:]]*runtime[[:space:]]*=' "${conf}" || \
+    printf '\n[engine]\nruntime = "/usr/local/bin/runsc-wrapper"\n' >> "${conf}"
+# Fail closed: verify the pin before any untrusted build runs.
+grep -qE '^[[:space:]]*runtime[[:space:]]*=[[:space:]]*"/usr/local/bin/runsc-wrapper"[[:space:]]*$' "${conf}" || {
+    echo "failed to pin podman OCI runtime to runsc-wrapper" >&2
+    exit 1
+}
 if [ -f "${from_registries_file}" ]; then
     install -D  "${from_registries_file}" "${CONTAINERS_CONFIG_DIR}"/registries.conf
 fi
