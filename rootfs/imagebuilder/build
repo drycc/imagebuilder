@@ -74,6 +74,10 @@ function podman_publish {
             fi
         done < "${ptype_envfile}"
     fi
+    # Route every RUN step through the OCI runtime (the gVisor wrapper from
+    # podman-setup) instead of buildah's default chroot isolation. Kept after
+    # the build-args so the flag does not split the --network host sequence.
+    cmd+=(--isolation=oci)
     run_scrubbed "${cmd[@]}"
     run_scrubbed podman push "${image}" --tls-verify=false
 }
@@ -93,23 +97,10 @@ function write_build_env {
     fi
 }
 
-CONTAINERS_CONFIG_DIR="${HOME}"/.config/containers
-mkdir -p "${CONTAINERS_CONFIG_DIR}"
-from_registries_file="/etc/imagebuilder/registries.conf"
-cp -rf /opt/drycc/podman/etc/containers/* "${CONTAINERS_CONFIG_DIR}"
-if [ -f "${from_registries_file}" ]; then
-    install -D  "${from_registries_file}" "${CONTAINERS_CONFIG_DIR}"/registries.conf
-fi
-
-# The directory cannot be changed, the position is hard coded, pack cli needs to be used.
-# https://github.com/buildpacks/pack/blob/main/internal/docker/context.go
-REGISTRY_AUTH_FILE="${HOME}"/.docker/config.json
-readonly REGISTRY_AUTH_FILE
-from_auths_file="/etc/imagebuilder/auths.json"
-if [ -f "${from_auths_file}" ]; then
-    install -D "${from_auths_file}" "${REGISTRY_AUTH_FILE}"
-fi
-export REGISTRY_AUTH_FILE
+# Podman userland environment (container config, registry credentials) is
+# staged by a dedicated script, sourced before the first podman invocation.
+# shellcheck source=/dev/null
+source /imagebuilder/podman-setup
 
 # fix: failed to reexec: Permission denied
 podman version>/dev/null 2>&1 || podman version

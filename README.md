@@ -41,6 +41,17 @@ pack and podman run with a scrubbed environment (only `HOME`, `PATH`,
 `DOCKER_HOST`, `REGISTRY_AUTH_FILE`, `PACK_VOLUME_KEY`), so bare `--env-file`
 or `--build-arg` names cannot harvest secrets from the build environment.
 
+## Build sandbox
+
+Build steps (Dockerfile `RUN` instructions and buildpack phases) execute inside
+a gVisor sandbox instead of directly on the host kernel, isolating untrusted
+build code from the node.
+
+One behavior difference to be aware of: `/tmp` inside a build step is an
+in-memory tmpfs and does **not** persist across `RUN` steps. Keep build
+artifacts in the working directory (or any non-`/tmp` path); only `/tmp` is
+affected.
+
 ## Development
 
 The Drycc project welcomes contributions from all developers. The high level process for development matches many other open source projects. See below for an outline.

@@ -8,3 +8,5 @@ type = "web"
 command = ["/bin/true"]
 TOML
 echo "e2e noop buildpack ran" >&2
+# Kernel evidence: lets the runsc scenario prove the build phase ran in gVisor.
+echo "e2e-buildpack-kernel: $(cat /proc/version)" >&2

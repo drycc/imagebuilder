@@ -47,10 +47,13 @@ SCENARIOS=(
   prebuild-mount-rshared
   prebuild-requires-drycc-uid
   build-container-default
+  build-container-oci-isolation
   build-container-failure
   build-container-skip-existing
   podman-service-wait
   registries-config
+  podman-runtime-config
+  podman-runtime-config-indented
   exit-trap-cleanup
   build-container-buildarg
   build-container-multiptype
@@ -170,6 +173,17 @@ scenario_build_container_default() {
   assert_not_contains "failed" "$E2E_TMP/$SCEN.out" "no failure text"
 }
 
+scenario_build_container_oci_isolation() {
+  new_scenario_env build-container-oci-isolation
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  # Every RUN step must go through the OCI runtime (runsc), not buildah's
+  # default chroot isolation, so untrusted code lands in the sandbox.
+  assert_call_contains podman "--isolation=oci" "RUN steps go through the OCI runtime"
+}
+
 scenario_build_container_failure() {
   new_scenario_env build-container-failure
   copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
@@ -218,6 +232,40 @@ scenario_registries_config() {
     "$SCEN_HOME/.config/containers/registries.conf" "registries.conf installed"
   assert_files_equal "$SCRIPT_DIR/fixtures/etc/auths.json" \
     "$SCEN_HOME/.docker/config.json" "auths.json installed"
+}
+
+scenario_podman_runtime_config() {
+  new_scenario_env podman-runtime-config
+  # Production-like stack config: rewriting the runtime must keep conmon_path
+  # and the other stack settings, and leave crun unselected.
+  printf '[engine]\nruntime="/opt/drycc/podman/bin/crun"\nconmon_path=["/opt/drycc/podman/libexec/podman/conmon"]\n' \
+    > /opt/drycc/podman/etc/containers/containers.conf
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  local conf="$SCEN_HOME/.config/containers/containers.conf"
+  assert_contains 'runtime = "/usr/local/bin/runsc-wrapper"' "$conf" "runtime pinned to gVisor wrapper"
+  assert_contains 'conmon_path' "$conf" "stack conmon_path preserved"
+  assert_not_contains 'podman/bin/crun' "$conf" "crun not left selected"
+  rm -f /opt/drycc/podman/etc/containers/containers.conf
+}
+
+scenario_podman_runtime_config_indented() {
+  new_scenario_env podman-runtime-config-indented
+  # A leading-whitespace runtime key must still be rewritten; a naive
+  # '^runtime' sed would miss it and silently leave crun selected (fail-open).
+  printf '[engine]\n  runtime="/opt/drycc/podman/bin/crun"\n' \
+    > /opt/drycc/podman/etc/containers/containers.conf
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_contains 'runtime = "/usr/local/bin/runsc-wrapper"' \
+    "$SCEN_HOME/.config/containers/containers.conf" "indented runtime key pinned"
+  assert_not_contains 'podman/bin/crun' \
+    "$SCEN_HOME/.config/containers/containers.conf" "crun not left selected"
+  rm -f /opt/drycc/podman/etc/containers/containers.conf
 }
 
 scenario_exit_trap_cleanup() {

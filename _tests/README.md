@@ -37,7 +37,7 @@ On unprivileged runners the three privilege-dependent prebuild scenarios
 not redden the PR gate. On this suite's reference runner the mount works and
 all three scenarios run for real.
 
-## L1 scenarios (26)
+## L1 scenarios (34)
 
 | Group | Scenario | Asserts |
 |---|---|---|
@@ -46,10 +46,13 @@ all three scenarios run for real.
 | prebuild | `prebuild-mount-rshared` | `mount --make-rshared /` succeeds |
 | prebuild | `prebuild-requires-drycc-uid` | missing `DRYCC_UID`/`DRYCC_GID` → loud fail-fast (env guards run before the mount, so no privilege needed) |
 | container | `build-container-default` | call order version→service→login→build→push; argv of each; reexec retry visible |
+| container | `build-container-oci-isolation` | `podman build` carries `--isolation=oci` so RUN steps go through the gVisor runtime |
 | container | `build-container-failure` | build rc≠0 propagates; no push |
 | container | `build-container-skip-existing` | `images -q` non-empty → no build |
 | container | `podman-service-wait` | service down → "Process podman failed", no login |
 | config | `registries-config` | registries.conf/auths.json land in `$HOME/.config/containers` and `$HOME/.docker/config.json` |
+| config | `podman-runtime-config` | stack containers.conf's runtime rewritten to runsc-wrapper; conmon_path etc. preserved |
+| config | `podman-runtime-config-indented` | leading-whitespace runtime key still rewritten; fails closed instead of falling back to crun |
 | trap | `exit-trap-cleanup` | pkills caddy+podman on success AND failure exits |
 | build-arg | `build-container-buildarg` | `.build-arg` lines become `--build-arg k=v` in file order |
 | ptype | `build-container-multiptype` | `.drycc` web+worker → two tagged builds, ptype arg files |
@@ -147,6 +150,11 @@ Extended: `buildpack-build`, `buildpack-clear-cache` — real `pack build
 no-op buildpack; no public builder images). The builder recipe is
 empirically validated against the pack/lifecycle versions shipped in the
 production image.
+
+gVisor: `runsc-container-sandbox`, `runsc-buildpack-sandbox` — assert the
+build actually runs inside the sandbox (a RUN step's `/proc/version` shows
+the Sentry kernel) and that layer commits persist across RUN steps. These
+require the rootful e2e agent.
 
 ### L2 environment
 
