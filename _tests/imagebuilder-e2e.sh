@@ -529,7 +529,13 @@ scenario_runsc_buildpack_sandbox() {
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
     "IMAGE_NAME=${REG_HOST}/drycc/e2e-app-pack-runsc:${VERSION}"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
-  assert_contains "e2e noop buildpack ran" "$E2E_OUT" "buildpack phases run under runsc"
+  assert_contains "e2e noop buildpack ran" "$E2E_OUT" "buildpack build phase ran"
+  # Runtime evidence: the build phase's /proc/version must be the Sentry
+  # kernel, which distinguishes this from a plain crun run.
+  if ! grep -qE 'e2e-buildpack-kernel:.*gvisor' "$E2E_OUT"; then
+    printf 'assert FAILED: buildpack build phase did not run under gVisor\n' >&2
+    return 1
+  fi
   assert_manifest "$REG_HOST" drycc/e2e-app-pack-runsc "$VERSION"
 }
 
@@ -713,7 +719,7 @@ main() {
   start_s3_fixture
   # buildpack scenarios need the minimal CNB builder fixture
   case " ${scenarios[*]} " in
-    *" buildpack-"*)
+    *" buildpack-"* | *" runsc-buildpack-sandbox "*)
       make_builder
       ;;
   esac
