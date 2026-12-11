@@ -11,7 +11,8 @@ ARG DRYCC_UID=1001 \
   RCLONE_VERSION="1.75.2" \
   CADDY_VERSION="2.11.8" \
   PACK_VERSION="0.40.10" \
-  GOSU_VERSION="1.20"
+  GOSU_VERSION="1.20" \
+  GVISOR_VERSION="20261207.3"
 
 RUN groupadd drycc --gid ${DRYCC_GID} \
   && useradd drycc -u ${DRYCC_UID} -g ${DRYCC_GID} -s /bin/bash -m -d ${DRYCC_HOME_DIR}
@@ -28,6 +29,7 @@ RUN install-packages procps psmisc \
   && install-stack jq $JQ_VERSION \
   && install-stack yq $YQ_VERSION \
   && install-stack podman $PODMAN_VERSION \
+  && install-stack gvisor $GVISOR_VERSION \
   && install-stack rclone $RCLONE_VERSION \
   && install-stack caddy $CADDY_VERSION \
   && install-stack pack $PACK_VERSION \

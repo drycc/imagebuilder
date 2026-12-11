@@ -1,0 +1,17 @@
+#!/bin/sh
+# OCI runtime entrypoint that runs every container under gVisor.
+#
+# podman's containers.conf `runtime` key accepts only a name or an absolute
+# path (the [runtimes] table with per-runtime args is gone in podman 5.x), so
+# the two flags runsc needs here are baked in via this wrapper:
+#
+#   --overlay2=none    buildah reads each RUN step's diff from the host-side
+#                      rootfs after the container exits. runsc's default
+#                      overlay (root:self) instead hides writes in an opaque
+#                      .gvisor.filestore.<id> blob that dies with the sandbox,
+#                      which silently commits empty layers. Disable the
+#                      in-sandbox overlay so writes land in the real rootfs.
+#   --ignore-cgroups   the rootless build user cannot write the host cgroup
+#                      hierarchy; runsc treats that as fatal where crun is
+#                      lenient. Pod-level limits still apply.
+exec /opt/drycc/gvisor/bin/runsc --overlay2=none --ignore-cgroups "$@"
