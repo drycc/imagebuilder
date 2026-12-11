@@ -99,6 +99,7 @@ function write_build_env {
 
 # Podman userland environment (container config, registry credentials) is
 # staged by a dedicated script, sourced before the first podman invocation.
+# shellcheck source=/dev/null
 source /imagebuilder/podman-setup
 
 # fix: failed to reexec: Permission denied
