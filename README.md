@@ -27,10 +27,19 @@ Normally, in container mode, as long as there is a Dockerfile in the root direct
 
 Add an empty `.clean_cache` file, clear image's associated cache before building.
 
-Builds always use the platform builder from `/etc/imagebuilder/buildpacks` and
-its embedded lifecycle through trusted creator mode. A workspace
-`.pack-builder` file is ignored and never read. External buildpack declarations
-in `project.toml` are rejected before pack runs.
+The builder defaults to the platform builder in `/etc/imagebuilder/buildpacks`.
+A `project.toml` that names a builder (`[build] builder` or
+`[io.buildpacks] builder`) overrides it. The platform builder runs pack's
+trusted creator flow with its embedded lifecycle; any other builder runs the
+untrusted five-phase flow with the platform lifecycle image in
+`/etc/imagebuilder/lifecycle`, so its buildpacks never see the privileged
+phases' registry credentials. A workspace `.pack-builder` file is ignored and
+never read. External buildpack declarations in `project.toml` are rejected
+before pack runs.
+
+pack and podman run with a scrubbed environment (only `HOME`, `PATH`,
+`DOCKER_HOST`, `REGISTRY_AUTH_FILE`, `PACK_VOLUME_KEY`), so bare `--env-file`
+or `--build-arg` names cannot harvest secrets from the build environment.
 
 ## Development
 

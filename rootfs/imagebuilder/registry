@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# Local authenticating gateway for registry access.
+#
+# The gateway holds the real registry credential (a platform-wide secret
+# shared by all tenants). pack/podman authenticate to the gateway with a
+# random per-build credential, so a compromised build only ever reaches a
+# worthless value. Writes are scoped to the current app's repository.
+#
+# The gateway adapts to the upstream registry's authentication scheme by
+# probing GET /v2/ and reading WWW-Authenticate:
+#   - Basic  -> every request carries the random credential; the gateway
+#               replaces it with the real Basic credential upstream.
+#   - Bearer -> the challenge realm points back at the gateway; the gateway
+#               exchanges the random credential for a token minted with the
+#               real credential and forced to the current app's scope, so a
+#               stolen token is powerless outside this repository.
+#
+# Usage (from build):
+#   gateway_env=$(/imagebuilder/registry)
+#   eval "${gateway_env}"
+#   podman login --username "${GATEWAY_USER}" --password "${GATEWAY_PASS}" "${GATEWAY_HOST}"
+#
+# Emits GATEWAY_HOST / GATEWAY_USER / GATEWAY_PASS / REPO_PREFIX / IMAGE_TAG
+# assignments on stdout.
+set -eo pipefail
+
+log_level="${LOG_LEVEL:-error}"
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+# on-cluster reuses the injected proxy host (and its port); off-cluster uses
+# the same loopback address.
+if [[ "${DRYCC_REGISTRY_LOCATION}" == "off-cluster" ]]; then
+    gateway_host="127.0.0.1:5555"
+else
+    gateway_host="${DRYCC_REGISTRY_PROXY_HOST:?DRYCC_REGISTRY_PROXY_HOST env required}"
+fi
+upstream="${DRYCC_REGISTRY_HOST:?DRYCC_REGISTRY_HOST env required}"
+
+# The write scope is the current app's repository (image name without the
+# registry host and tag).
+image_tag="${IMAGE_NAME##*:}"
+repo_prefix="${IMAGE_NAME%:"${image_tag}"}"
+repo_prefix="${repo_prefix#*/}"
+
+# Random per-build credential for pack/podman -> gateway authentication.
+gateway_user="job-$(openssl rand -hex 8)"
+gateway_pass=$(openssl rand -base64 32)
+
+# ---------------------------------------------------------------------------
+# Probe the upstream authentication scheme
+# ---------------------------------------------------------------------------
+
+# Probes GET /v2/ over HTTPS first, then HTTP. Sets PROBE_HEADER to the
+# response's WWW-Authenticate (empty for anonymous registries) and
+# upstream_scheme to the scheme that answered. The scheme is probed, not
+# inferred: Bearer registries may serve plain HTTP (the e2e fixture) or
+# HTTPS (external registries). Only a clean registry answer (200 or 401)
+# selects a scheme; anything else fails closed instead of silently
+# downgrading the real credential to plain HTTP.
+#
+# Must run without command substitution: the variable assignments only
+# land in the current shell.
+probe_upstream() {
+    local https_code http_code
+    https_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+        "https://${upstream}/v2/" 2>/dev/null) || https_code=000
+    if [[ "${https_code}" == "200" || "${https_code}" == "401" ]]; then
+        upstream_scheme="https"
+    else
+        http_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+            "http://${upstream}/v2/" 2>/dev/null) || http_code=000
+        if [[ "${http_code}" == "200" || "${http_code}" == "401" ]]; then
+            upstream_scheme="http"
+        else
+            echo "upstream registry ${upstream} unreachable (https=${https_code}, http=${http_code})" >&2
+            exit 1
+        fi
+    fi
+    PROBE_HEADER=$(curl -sI --max-time 5 "${upstream_scheme}://${upstream}/v2/" 2>/dev/null \
+        | grep -i '^www-authenticate:' || true)
+}
+
+# Extracts the value of a WWW-Authenticate parameter (key="value").
+auth_param() {
+    printf '%s' "${1}" | sed -n "s/.*${2}=\"\([^\"]*\)\".*/\1/p"
+}
+
+# ---------------------------------------------------------------------------
+# Gateway configuration
+# ---------------------------------------------------------------------------
+# Values containing quotes or '$' are exported and referenced inside the
+# Caddyfile through {env.*} placeholders; the templates themselves carry no
+# escaping.
+export GATEWAY_USER="${gateway_user}"
+GATEWAY_HASH=$(caddy hash-password --plaintext "${gateway_pass}")
+export GATEWAY_HASH
+GATEWAY_AUTH=$(printf '%s:%s' \
+    "${DRYCC_REGISTRY_USERNAME:?}" "${DRYCC_REGISTRY_PASSWORD:?}" | base64 -w0)
+export GATEWAY_AUTH
+
+# The upstream scheme is probed together with the auth header; both
+# assignments land in this shell (see the note on probe_upstream).
+upstream_scheme="https"
+probe_upstream
+auth_header="${PROBE_HEADER}"
+
+if [[ "${auth_header}" =~ [Bb]earer ]]; then
+    # The token endpoint comes from the realm: its host part is the token
+    # server (which may differ from the registry host), its path part is the
+    # endpoint (e.g. /service/token). The token server is proxied with the
+    # real credential injected; its scheme follows the realm URL.
+    realm_url="$(auth_param "${auth_header}" realm)"
+    token_path="$(printf '%s' "${realm_url}" | sed -E 's#^https?://[^/]+##')"
+    # shellcheck disable=SC2034  # referenced in render_caddyfile's heredoc
+    token_upstream="$(printf '%s' "${realm_url}" | sed -E 's#^https?://([^/]+).*#\1#')"
+    # shellcheck disable=SC2034  # referenced in render_caddyfile's heredoc
+    token_scheme="https"
+    if printf '%s' "${realm_url}" | grep -q '^http://'; then
+        # shellcheck disable=SC2034  # referenced in render_caddyfile's heredoc
+        token_scheme="http"
+    fi
+    # shellcheck disable=SC2034  # referenced in render_caddyfile's heredoc
+    service_value="$(auth_param "${auth_header}" service)"
+    # The challenge must point the client back at the gateway, not upstream.
+    if [[ -n "${service_value}" ]]; then
+        export GATEWAY_CHALLENGE="Bearer realm=\"http://${gateway_host}${token_path}\",service=\"${service_value}\""
+        export GATEWAY_TOKEN_QUERY="${token_path}?service=${service_value}&scope=repository:${repo_prefix}:pull,push"
+    else
+        export GATEWAY_CHALLENGE="Bearer realm=\"http://${gateway_host}${token_path}\""
+        export GATEWAY_TOKEN_QUERY="${token_path}?scope=repository:${repo_prefix}:pull,push"
+    fi
+fi
+
+# The per-mode upstream directive: Bearer registries get their challenge
+# rewritten back to the gateway; Basic registries get the real credential
+# injected. Quoted values are safe here: heredoc interpolation does not
+# re-expand the embedded quotes.
+if [[ "${auth_header}" =~ [Bb]earer ]]; then
+    upstream_directive='header_down WWW-Authenticate ".*" {env.GATEWAY_CHALLENGE}'
+else
+    upstream_directive='header_up Authorization "Basic {env.GATEWAY_AUTH}"'
+fi
+
+# Renders the gateway Caddyfile. Both modes share one ordered rule set
+# (token exchange first, then scoped writes, then the write deny-all, then
+# reads); only the credential exchange differs.
+render_caddyfile() {
+    cat <<EOF
+{
+    admin off
+    persist_config off
+    auto_https off
+}
+http://${gateway_host} {
+$(if [[ "${auth_header}" =~ [Bb]earer ]]; then
+    cat <<EOF2
+    @token path ${token_path}
+    handle @token {
+        basic_auth {
+            ${gateway_user} {env.GATEWAY_HASH}
+        }
+        rewrite * {env.GATEWAY_TOKEN_QUERY}
+        reverse_proxy ${token_scheme}://${token_upstream} {
+            header_up Authorization "Basic {env.GATEWAY_AUTH}"
+        }
+    }
+EOF2
+else
+    cat <<EOF2
+    basic_auth {
+        ${gateway_user} {env.GATEWAY_HASH}
+    }
+EOF2
+fi)
+    @app_write {
+        not method GET HEAD OPTIONS
+        path /v2/${repo_prefix}/*
+    }
+    handle @app_write {
+        reverse_proxy ${upstream_scheme}://${upstream} {
+            ${upstream_directive}
+        }
+    }
+    @other_write {
+        not method GET HEAD OPTIONS
+    }
+    handle @other_write {
+        respond 403
+    }
+    handle {
+        reverse_proxy ${upstream_scheme}://${upstream} {
+            ${upstream_directive}
+        }
+    }
+}
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Run the gateway
+# ---------------------------------------------------------------------------
+
+# caddy output must never reach this script's stdout: the caller captures
+# stdout via command substitution. Debug mode sends it to stderr so it stays
+# visible in the build log; quiet mode discards it.
+caddyfile=$(mktemp)
+render_caddyfile > "${caddyfile}"
+# caddy gets a minimal environment: only the gateway placeholders it needs.
+# The job's registry/storage secrets are deliberately not inherited.
+# caddy output must never reach this script's stdout (the caller captures
+# stdout via command substitution). Debug mode sends it to stderr so it
+# stays visible in the build log; quiet mode discards it.
+if [[ ${log_level} != "debug" ]] ; then
+    env -i HOME="${HOME}" PATH="${PATH}" \
+        GATEWAY_HASH="${GATEWAY_HASH}" \
+        GATEWAY_AUTH="${GATEWAY_AUTH}" \
+        GATEWAY_CHALLENGE="${GATEWAY_CHALLENGE:-}" \
+        GATEWAY_TOKEN_QUERY="${GATEWAY_TOKEN_QUERY:-}" \
+        DOUBLES_STATE="${DOUBLES_STATE:-}" \
+        caddy run --config "${caddyfile}" --adapter caddyfile > /dev/null 2>&1 &
+else
+    env -i HOME="${HOME}" PATH="${PATH}" \
+        GATEWAY_HASH="${GATEWAY_HASH}" \
+        GATEWAY_AUTH="${GATEWAY_AUTH}" \
+        GATEWAY_CHALLENGE="${GATEWAY_CHALLENGE:-}" \
+        GATEWAY_TOKEN_QUERY="${GATEWAY_TOKEN_QUERY:-}" \
+        DOUBLES_STATE="${DOUBLES_STATE:-}" \
+        caddy run --config "${caddyfile}" --adapter caddyfile >&2 2>&1 &
+fi
+
+# Wait until the gateway actually serves: a process check passes while caddy
+# is still parsing a broken configuration (it exits right after), so probe
+# the endpoint instead. Any HTTP answer (401 challenge, 200) means ready.
+gateway_ready=false
+for _ in {0..4}; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${gateway_host}/v2/" 2>/dev/null) || code=000
+    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+        gateway_ready=true
+        break
+    fi
+    sleep 3
+done
+if [[ "${gateway_ready}" != "true" ]]; then
+    echo "gateway at ${gateway_host} did not come up (caddy config or upstream unreachable)" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Hand the gateway parameters to the caller
+# ---------------------------------------------------------------------------
+
+printf 'GATEWAY_HOST=%q\n' "${gateway_host}"
+printf 'GATEWAY_USER=%q\n' "${gateway_user}"
+printf 'GATEWAY_PASS=%q\n' "${gateway_pass}"
+printf 'REPO_PREFIX=%q\n' "${repo_prefix}"
+printf 'IMAGE_TAG=%q\n' "${image_tag}"

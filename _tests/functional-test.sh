@@ -31,6 +31,7 @@ source "$SCRIPT_DIR/lib.sh"
 # The platform builder baked into /etc/imagebuilder/buildpacks by
 # rootfs/Dockerfile.test at image build time.
 PLATFORM_BUILDER="${DEV_REGISTRY}/drycc/buildpacks:${CODENAME}"
+PLATFORM_LIFECYCLE="${DEV_REGISTRY}/drycc/lifecycle:${CODENAME}"
 
 # Activate installed stacks (jq/yq/gosu) exactly as the production entrypoint
 # does; a no-op outside the container. Redirected: some stack profile.d
@@ -54,14 +55,19 @@ SCENARIOS=(
   build-container-buildarg
   build-container-multiptype
   build-container-dockerfile-key
+  build-container-dockerfile-injection-rejected
   get-object-success
   get-object-waits-for-storage
   tar-fetch-extract
   registry-oncluster-proxy
+  registry-gateway-bearer
   registry-proxy-required
   caddy-start-failure
   debug-log-level
   pack-builder-config
+  buildpack-custom-builder
+  buildpack-custom-builder-schema-v2
+  buildpack-builder-injection-rejected
   buildpack-command
   buildpack-project-buildpacks-rejected
   buildpack-clear-cache
@@ -152,13 +158,13 @@ scenario_build_container_default() {
   assert_eq "${SELF_CHECK_BREAK:-0}" "$BUILD_RC" "build exit code"
   assert_call_order podman "version" "system service" "login" "build" "push"
   assert_call_contains podman \
-    "login --username e2e-user --password e2e-pass registry.example.com:5000 --tls-verify=false" \
+    "login --username job-deadbeefcafe1234 --password cmFuZG9tLXNlY3JldC1wYXNz 127.0.0.1:5555 --tls-verify=false" \
     "off-cluster login"
   assert_call_contains podman \
-    "build . -f Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host" \
+    "build . -f Dockerfile --tag 127.0.0.1:5555/drycc/testapp:git-abc123 --network host" \
     "default container build"
   assert_call_contains podman \
-    "push registry.example.com:5000/drycc/testapp:git-abc123 --tls-verify=false" \
+    "push 127.0.0.1:5555/drycc/testapp:git-abc123 --tls-verify=false" \
     "push after build"
   assert_contains "podman version 99.0" "$E2E_TMP/$SCEN.out" "reexec retry visible"
   assert_not_contains "failed" "$E2E_TMP/$SCEN.out" "no failure text"
@@ -180,11 +186,11 @@ scenario_build_container_skip_existing() {
   copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
   install_doubles
   mkdir -p "$STATE/images"
-  echo "sha256-abc" > "$STATE/images/registry.example.com_5000_drycc_testapp_git-abc123"
+  echo "sha256-abc" > "$STATE/images/127.0.0.1_5555_drycc_testapp_git-abc123"
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_contains podman "login --username e2e-user" "login still happens"
-  assert_call_contains podman "images -q registry.example.com:5000/drycc/testapp:git-abc123" \
+  assert_call_contains podman "login --username job-deadbeefcafe1234" "login still happens"
+  assert_call_contains podman "images -q 127.0.0.1:5555/drycc/testapp:git-abc123" \
     "existing image queried"
   assert_call_not_contains podman "build " "no build for existing image"
 }
@@ -240,7 +246,7 @@ scenario_build_container_buildarg() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains podman \
-    "build . -f Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg FOO=bar --build-arg BAZ=qux" \
+    "build . -f Dockerfile --tag 127.0.0.1:5555/drycc/testapp:git-abc123 --network host --build-arg FOO=bar --build-arg BAZ=qux" \
     "build args from .build-arg appended in file order"
 }
 
@@ -251,10 +257,10 @@ scenario_build_container_multiptype() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains podman \
-    "build . -f dockerfiles/web/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host --build-arg PTYPE_ARG=1" \
+    "build . -f dockerfiles/web/Dockerfile --tag 127.0.0.1:5555/drycc/testapp:git-abc123 --network host --build-arg PTYPE_ARG=1" \
     "web ptype build with its build args"
   assert_call_contains podman \
-    "build . -f dockerfiles/worker/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123-worker --network host" \
+    "build . -f dockerfiles/worker/Dockerfile --tag 127.0.0.1:5555/drycc/testapp:git-abc123-worker --network host" \
     "worker ptype build"
   assert_call_count podman "build ." 2 "exactly two ptype builds"
   assert_contains "PTYPE_ARG=1" /home/drycc/.config/build-arg-web "ptype build-arg file"
@@ -267,7 +273,7 @@ scenario_build_container_dockerfile_key() {
   run_build
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains podman \
-    "build . -f dockerfiles/custom/Dockerfile --tag registry.example.com:5000/drycc/testapp:git-abc123 --network host" \
+    "build . -f dockerfiles/custom/Dockerfile --tag 127.0.0.1:5555/drycc/testapp:git-abc123 --network host" \
     "build.docker key selects the dockerfile"
 }
 
@@ -334,14 +340,68 @@ scenario_registry_oncluster_proxy() {
     "DRYCC_REGISTRY_HOST=registry.internal:5000" \
     "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
   assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_contains caddy "reverse-proxy --from :5555 --to registry.internal:5000" \
-    "caddy proxies to the real registry"
+  assert_call_contains caddy "run --config" "caddy runs the gateway config"
+  assert_call_contains caddy "--adapter caddyfile" "caddyfile adapter"
   assert_call_contains podman \
-    "login --username e2e-user --password e2e-pass 127.0.0.1:5555 --tls-verify=false" \
-    "login through the proxy"
+    "login --username job-deadbeefcafe1234 --password cmFuZG9tLXNlY3JldC1wYXNz 127.0.0.1:5555 --tls-verify=false" \
+    "login through the gateway with the random credential"
   assert_call_contains podman \
     "push 127.0.0.1:5555/drycc/testapp:git-abc123 --tls-verify=false" \
     "push through the proxy image name"
+  # The generated gateway config scopes writes to the app repo and keeps the
+  # real credential out of the file (it reaches caddy via env only).
+  assert_contains "path /v2/drycc/testapp/*" "$STATE/Caddyfile" "write scoped to the app repo"
+  assert_contains "basic_auth" "$STATE/Caddyfile" "writes require the random credential"
+  assert_contains 'header_up Authorization "Basic {env.GATEWAY_AUTH}"' "$STATE/Caddyfile" \
+    "upstream credential via env placeholder (fully quoted)"
+  assert_contains "GATEWAY_AUTH=ZTJlLXVzZXI6ZTJlLXBhc3M=" "$STATE/gateway-env.log" \
+    "real credential exported to the gateway only"
+}
+
+scenario_registry_gateway_bearer() {
+  new_scenario_env registry-gateway-bearer
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  # The curl double answers the /v2/ probe with a Bearer challenge so the
+  # gateway renders the token-exchange configuration.
+  mkdir -p "$STATE/probe"
+  cat > "$STATE/probe/auth-header" <<'EOF'
+Www-Authenticate: Bearer realm="https://registry.example.com:5000/service/token",service="token-service"
+EOF
+  install_doubles
+  run_build \
+    "DRYCC_REGISTRY_LOCATION=on-cluster" \
+    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
+    "DRYCC_REGISTRY_HOST=registry.example.com:5000" \
+    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
+  assert_eq 0 "$BUILD_RC" "build exit code"
+  assert_call_contains podman \
+    "login --username job-deadbeefcafe1234 --password cmFuZG9tLXNlY3JldC1wYXNz 127.0.0.1:5555 --tls-verify=false" \
+    "login through the gateway with the random credential"
+
+  # The token-exchange handle must be ordered BEFORE the write deny-all, or
+  # token requests are answered with 403 (this ordering was a real bug).
+  local caddy="$STATE/Caddyfile"
+  assert_contains "handle @token" "$caddy" "token exchange handle rendered"
+  assert_contains "reverse_proxy https://registry.example.com:5000" "$caddy" \
+    "bearer upstream uses https"
+  assert_contains "scope=repository:drycc/testapp:pull,push" "$STATE/gateway-env.log" \
+    "token query forces the app repository scope"
+  assert_contains "GATEWAY_CHALLENGE=Bearer realm=\"http://127.0.0.1:5555/service/token\"" \
+    "$STATE/gateway-env.log" "challenge points the client back at the gateway"
+  assert_contains "GATEWAY_AUTH=ZTJlLXVzZXI6ZTJlLXBhc3M=" "$STATE/gateway-env.log" \
+    "real credential exported to the gateway only"
+  assert_contains 'header_up Authorization "Basic {env.GATEWAY_AUTH}"' "$STATE/Caddyfile" \
+    "token exchange injects the real credential upstream (fully quoted)"
+  assert_not_contains "Basic ZTJlLXVzZXI6ZTJlLXBhc3M=" "$caddy" \
+    "real credential never lands in the Caddyfile"
+  local token_line deny_line
+  token_line=$(grep -n "handle @token" "$caddy" | head -n1 | cut -d: -f1)
+  deny_line=$(grep -n "handle @other_write" "$caddy" | head -n1 | cut -d: -f1)
+  if [ -z "$token_line" ] || [ -z "$deny_line" ] || [ "$token_line" -ge "$deny_line" ]; then
+    printf 'assert FAILED [%s]: token handle (line %s) must precede the deny-all (line %s) in %s\n' \
+      "token exchange ordered before the write deny-all" "$token_line" "$deny_line" "$caddy" >&2
+    return 1
+  fi
 }
 
 scenario_registry_proxy_required() {
@@ -367,7 +427,7 @@ scenario_caddy_start_failure() {
     "DRYCC_REGISTRY_HOST=registry.internal:5000" \
     "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
   assert_not_zero "$BUILD_RC" "caddy failure fails the build"
-  assert_contains "Process caddy failed" "$E2E_TMP/$SCEN.out" "failure message"
+  assert_contains "did not come up" "$E2E_TMP/$SCEN.out" "failure message"
   assert_call_not_contains podman "login " "no login when caddy failed"
 }
 
@@ -417,7 +477,7 @@ scenario_pack_builder_config() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code (default builder)"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder" \
+    "build 127.0.0.1:5555/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder" \
     "default builder uses its embedded lifecycle through trusted creator"
   assert_call_not_contains pack "--lifecycle-image" \
     "default builder does not fetch a separate lifecycle"
@@ -435,6 +495,91 @@ scenario_pack_builder_config() {
     "workspace custom builder is never read"
 }
 
+scenario_buildpack_custom_builder() {
+  new_scenario_env buildpack-custom-builder
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  cat > /workspace/project.toml <<'EOF'
+[build]
+builder = "docker.io/heroku/builder:24"
+EOF
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code (custom builder)"
+  assert_call_contains pack \
+    "--builder docker.io/heroku/builder:24 --lifecycle-image ${PLATFORM_LIFECYCLE}" \
+    "custom builder runs the untrusted flow with the platform lifecycle"
+  assert_call_not_contains pack "--trust-builder" \
+    "custom builder is not trusted"
+}
+
+scenario_buildpack_custom_builder_schema_v2() {
+  # Schema 0.2/0.3 live in the io.buildpacks namespace; the builder field must
+  # be recognized there too, not only under [build] (schema 0.1).
+  new_scenario_env buildpack-custom-builder-schema-v2
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  cat > /workspace/project.toml <<'EOF'
+[_]
+schema-version = "0.2"
+
+[io.buildpacks]
+builder = "docker.io/heroku/builder:24"
+EOF
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code (schema 0.2 builder)"
+  assert_call_contains pack \
+    "--builder docker.io/heroku/builder:24 --lifecycle-image ${PLATFORM_LIFECYCLE}" \
+    "schema 0.2 builder runs the untrusted flow"
+  assert_call_not_contains pack "--trust-builder" "schema 0.2 builder is not trusted"
+
+  new_scenario_env buildpack-custom-builder-schema-v2
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  cat > /workspace/project.toml <<'EOF'
+[_]
+schema-version = "0.3"
+
+[io.buildpacks]
+builder = "docker.io/heroku/builder:24"
+EOF
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_eq 0 "$BUILD_RC" "build exit code (schema 0.3 builder)"
+  assert_call_contains pack \
+    "--builder docker.io/heroku/builder:24 --lifecycle-image ${PLATFORM_LIFECYCLE}" \
+    "schema 0.3 builder runs the untrusted flow"
+  assert_call_not_contains pack "--trust-builder" "schema 0.3 builder is not trusted"
+}
+
+scenario_buildpack_builder_injection_rejected() {
+  new_scenario_env buildpack-builder-injection
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
+  cat > /workspace/project.toml <<'EOF'
+[build]
+builder = "example.com/evil/builder:1 --trust-builder --volume /home/drycc:/host"
+EOF
+  install_doubles
+  run_build "DRYCC_STACK=buildpack"
+  assert_not_zero "$BUILD_RC" "descriptor builder with injected flags is rejected"
+  assert_contains "invalid builder reference" "$E2E_TMP/$SCEN.out"     "builder validation rejects the descriptor"
+  assert_call_not_contains pack "build " "pack is never invoked"
+}
+
+scenario_build_container_dockerfile_injection_rejected() {
+  new_scenario_env build-container-dockerfile-injection
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  mkdir -p /workspace/.drycc
+  cat > /workspace/.drycc/web.yaml <<'EOF'
+ptype: web
+build:
+  docker: "Dockerfile --volume /home/drycc:/host"
+EOF
+  install_doubles
+  run_build
+  assert_not_zero "$BUILD_RC" "injected dockerfile path is rejected"
+  assert_contains "invalid Dockerfile path" "$E2E_TMP/$SCEN.out"     "dockerfile validation rejects the descriptor"
+  assert_call_not_contains podman "build " "podman build is never invoked"
+}
+
 scenario_buildpack_command() {
   new_scenario_env buildpack-command
   copy_fixture "$SCRIPT_DIR/fixtures/apps/buildpack"
@@ -442,7 +587,7 @@ scenario_buildpack_command() {
   run_build "DRYCC_STACK=buildpack"
   assert_eq 0 "$BUILD_RC" "build exit code"
   assert_call_contains pack \
-    "build registry.example.com:5000/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
+    "build 127.0.0.1:5555/drycc/testapp:git-abc123 --builder ${PLATFORM_BUILDER} --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image 127.0.0.1:5555/drycc/testapp:latest --publish --cache-image 127.0.0.1:5555/drycc/testapp:cache --tag 127.0.0.1:5555/drycc/testapp:latest --default-process web --env-file /home/drycc/.config/build-arg --network host" \
     "full pack invocation line"
   assert_contains "PACK_VOLUME_KEY=testapp" "$STATE/calls-pack.log.detail" \
     "PACK_VOLUME_KEY exported for the pack volume"

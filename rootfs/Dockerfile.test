@@ -27,6 +27,7 @@ RUN install-packages procps psmisc \
   && usermod --add-subuids 200000-201000 --add-subgids 200000-201000 drycc \
   && mkdir -p /etc/imagebuilder /opt/drycc/podman/etc/containers \
   && printf '%s/drycc/buildpacks:%s\n' "${DEV_REGISTRY}" "${CODENAME}" > /etc/imagebuilder/buildpacks \
+  && printf '%s/drycc/lifecycle:%s\n' "${DEV_REGISTRY}" "${CODENAME}" > /etc/imagebuilder/lifecycle \
   && printf 'unqualified-search-registries = ["%s"]\n' "${DEV_REGISTRY}" > /opt/drycc/podman/etc/containers/registries.conf \
   && chown -R ${DRYCC_UID}:${DRYCC_GID} ${DRYCC_HOME_DIR} \
   && rm -rf \

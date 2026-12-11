@@ -39,9 +39,13 @@ export DEV_REGISTRY CODENAME VERSION
 CORE_SCENARIOS=(
   container-build-offcluster
   container-build-oncluster
+  container-build-bearer
   container-multiptype
   tar-fetch-build
   container-build-failure
+  container-build-admin-api-blocked
+  container-build-env-scrub
+  gateway-path-scope
   chart-config
 )
 EXTENDED_SCENARIOS=(
@@ -90,9 +94,32 @@ EOF
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
     "IMAGE_NAME=127.0.0.1:${proxy_port}/drycc/e2e-app:${VERSION}"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
-  assert_contains "Process caddy started" "$E2E_OUT" "real caddy proxy started"
-  # the push went through the caddy proxy; the manifest is reachable directly
+  # the push went through the caddy gateway; the manifest is reachable directly
   assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
+}
+
+scenario_container_build_bearer() {
+  new_e2e_scenario container-build-bearer
+  # off-cluster push through the gateway against a real Bearer-token registry:
+  # the gateway exchanges the random per-build credential for a token scoped
+  # to the app repository, so the push lands without the real credential ever
+  # reaching the build.
+  prepare_etc
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN touch /ok
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${BEARER_REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${BEARER_REG_HOST}/drycc/e2e-bearer:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  # the manifest is reachable under the original domain, authenticated via
+  # the fixture's token server
+  assert_manifest_bearer "$BEARER_REG_HOST" drycc/e2e-bearer "$VERSION"
 }
 
 scenario_container_multiptype() {
@@ -199,6 +226,97 @@ extract_chart_config() {
       exit
     }
   ' "$file"
+}
+
+scenario_container_build_admin_api_blocked() {
+  new_e2e_scenario container-build-admin-api-blocked
+  prepare_etc
+  # The build container shares the pod network namespace. If Caddy's admin
+  # API (localhost:2019) is reachable, a malicious RUN could POST /load and
+  # read GATEWAY_AUTH, i.e. the real registry credential. This must fail.
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+RUN if wget -q --spider http://127.0.0.1:2019/config/ 2>/dev/null; then \
+      echo "caddy admin API reachable from the build container" >&2; \
+      exit 1; \
+    fi
+RUN touch /admin-blocked
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-admin:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_manifest "$REG_HOST" drycc/e2e-admin "$VERSION"
+}
+
+scenario_container_build_env_scrub() {
+  new_e2e_scenario container-build-env-scrub
+  prepare_etc
+  # Bare names in .build-arg make pack/podman resolve the value from their own
+  # environment. With the scrubbed environment the resolved values must be
+  # empty, so a build that declares these ARGs sees nothing.
+  printf 'DRYCC_REGISTRY_PASSWORD\nDRYCC_STORAGE_SECRETKEY\n' > "$E2E_WS/.build-arg"
+  cat > "$E2E_WS/Dockerfile" <<EOF
+FROM ${REG_HOST}/library/busybox:latest
+ARG DRYCC_REGISTRY_PASSWORD
+ARG DRYCC_STORAGE_SECRETKEY
+RUN if [ -n "\$DRYCC_REGISTRY_PASSWORD" ] || [ -n "\$DRYCC_STORAGE_SECRETKEY" ]; then \
+      echo "secret leaked into the build environment" >&2; \
+      exit 1; \
+    fi
+RUN touch /env-scrubbed
+EOF
+  run_imagebuilder \
+    "DRYCC_STACK=container" \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "DRYCC_STORAGE_ACCESSKEY=leaktest-accesskey" \
+    "DRYCC_STORAGE_SECRETKEY=leaktest-secretkey" \
+    "IMAGE_NAME=${REG_HOST}/drycc/e2e-envscrub:${VERSION}"
+  assert_eq 0 "$E2E_RC" "imagebuilder exit code"
+  assert_manifest "$REG_HOST" drycc/e2e-envscrub "$VERSION"
+}
+
+scenario_gateway_path_scope() {
+  new_e2e_scenario gateway-path-scope
+  prepare_etc
+  # Run the gateway directly (no full build) and exercise its write scope with
+  # the per-build random credential. The current repo is forwarded (the bearer
+  # upstream then asks for a token, 401); every other write path must be
+  # rejected by the gateway itself (403), including encoded and dot-dot forms.
+  podman run --rm --privileged --network host \
+    -v "$E2E_ETC:/etc/imagebuilder:ro" \
+    -e DRYCC_REGISTRY_LOCATION=off-cluster \
+    -e "DRYCC_REGISTRY_HOST=${BEARER_REG_HOST}" \
+    -e DRYCC_REGISTRY_USERNAME=e2e-user \
+    -e DRYCC_REGISTRY_PASSWORD=e2e-pass \
+    -e "IMAGE_NAME=${BEARER_REG_HOST}/drycc/scopeapp:${VERSION}" \
+    -e LOG_LEVEL=error \
+    --entrypoint /bin/bash "$IMAGE" -c '
+      source /usr/bin/init-stack
+      gateway_env=$(/imagebuilder/registry); eval "$gateway_env"
+      auth="$GATEWAY_USER:$GATEWAY_PASS"
+      code_own=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
+        "http://127.0.0.1:5555/v2/drycc/scopeapp/blobs/uploads/")
+      code_other=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
+        "http://127.0.0.1:5555/v2/other/repo/blobs/uploads/")
+      code_encoded=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
+        "http://127.0.0.1:5555/v2/drycc%2Fscopeapp%2F..%2Fother/repo/blobs/uploads/")
+      code_dotdot=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
+        "http://127.0.0.1:5555/v2/drycc/scopeapp/../../other/repo/blobs/uploads/")
+      echo "own=$code_own other=$code_other encoded=$code_encoded dotdot=$code_dotdot"
+    ' > "$E2E_OUT" 2>&1
+  E2E_RC=$?
+  assert_eq 0 "$E2E_RC" "gateway harness exit code"
+  assert_contains "other=403" "$E2E_OUT" "write to another repo is rejected"
+  assert_contains "encoded=403" "$E2E_OUT" "URL-encoded path traversal is rejected"
+  assert_contains "dotdot=403" "$E2E_OUT" "dot-dot path traversal is rejected"
 }
 
 scenario_chart_config() {
@@ -376,6 +494,7 @@ scenario_buildpack_clear_cache() {
 cleanup() {
   local status=$?
   stop_s3_fixture
+  stop_bearer_registry
   stop_local_registry
   if [ "$status" -ne 0 ] || [ "${E2E_KEEP:-0}" = "1" ]; then
     if [ -d "$E2E_TMP" ]; then
@@ -540,6 +659,11 @@ main() {
     || fail "privileged containers cannot mount on this agent (rootful? cgroup v2?)"
   log "rootful capability check passed"
   start_local_registry
+  case " ${scenarios[*]} " in
+    *" container-build-bearer "* | *" gateway-path-scope "*)
+      start_bearer_registry
+      ;;
+  esac
   start_s3_fixture
   # buildpack scenarios need the minimal CNB builder fixture
   case " ${scenarios[*]} " in

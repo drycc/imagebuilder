@@ -10,6 +10,24 @@ fi
 
 alias podman='podman --log-level ${log_level} --cgroup-manager=cgroupfs --events-backend=file'
 
+# Runs a command with a scrubbed environment: only what the build genuinely
+# needs survives. pack resolves credential-less env-file entries from its own
+# environment, and podman does the same for bare --build-arg names, so a
+# secret anywhere in this process' environment could otherwise be pulled into
+# the build by a .build-arg line.
+#
+# DOUBLES_STATE is the test-double state directory; it is empty in production.
+function run_scrubbed {
+    env -i \
+        HOME="${HOME}" \
+        PATH="${PATH}" \
+        DOCKER_HOST="${DOCKER_HOST:-}" \
+        REGISTRY_AUTH_FILE="${REGISTRY_AUTH_FILE:-}" \
+        PACK_VOLUME_KEY="${PACK_VOLUME_KEY:-}" \
+        DOUBLES_STATE="${DOUBLES_STATE:-}" \
+        "$@"
+}
+
 function clean_before_exit {
     # delay before exiting, so stdout/stderr flushes through the logging system
     # pkill returns 1 when no process matched; under `set -e` that would
@@ -40,27 +58,24 @@ function waiting_process {
 }
 
 function podman_publish {
-    local image dockerfile
-    image=$1
-    dockerfile=$2
-
-    podman_build="podman build . -f ${dockerfile} --tag ${image} --network host"
-    podman_push="podman push ${image} --tls-verify=false"
-    # append build arg
-    for build_arg in $( < "${envfile}" )
-    do
-        podman_build="$podman_build --build-arg $build_arg"
-    done
-    # append ptype build arg
-    if [[ -n "$3" ]]; then
-        for build_arg in $( < "${3}" )
-        do
-            podman_build="$podman_build --build-arg $build_arg"
-        done
+    local image=$1 dockerfile=$2 ptype_envfile=${3:-} build_arg
+    # Arrays keep application-controlled values (image, dockerfile, env-file
+    # lines) as single argv entries, so they cannot inject extra podman flags.
+    local -a cmd=(podman build . -f "${dockerfile}" --tag "${image}" --network host)
+    while IFS= read -r build_arg; do
+        if [[ -n "${build_arg}" ]]; then
+            cmd+=(--build-arg "${build_arg}")
+        fi
+    done < "${envfile}"
+    if [[ -n "${ptype_envfile}" ]]; then
+        while IFS= read -r build_arg; do
+            if [[ -n "${build_arg}" ]]; then
+                cmd+=(--build-arg "${build_arg}")
+            fi
+        done < "${ptype_envfile}"
     fi
-    # build and push
-    $podman_build
-    $podman_push
+    run_scrubbed "${cmd[@]}"
+    run_scrubbed podman push "${image}" --tls-verify=false
 }
 
 function write_build_env {
@@ -98,8 +113,11 @@ export REGISTRY_AUTH_FILE
 
 # fix: failed to reexec: Permission denied
 podman version>/dev/null 2>&1 || podman version
-# podman service
-podman system service --time 0 &
+# podman service. It outlives this script phase, so give it a minimal
+# environment: it must not inherit the job's registry/storage secrets.
+# DOUBLES_STATE is the test-double state directory (empty in production).
+env -i HOME="${HOME}" PATH="${PATH}" DOUBLES_STATE="${DOUBLES_STATE:-}" \
+    podman system service --time 0 &
 
 waiting_process podman
 if [[ -n "${TAR_PATH}" ]]; then
@@ -107,33 +125,48 @@ if [[ -n "${TAR_PATH}" ]]; then
     tar -xzf /tmp/app.tgz -C /workspace/ && unset TAR_PATH
 fi
 
-pack_builder=$(< /etc/imagebuilder/buildpacks tr -d '[:space:]')
-
-# Get registry and login
-if [[ "${DRYCC_REGISTRY_LOCATION}" == "off-cluster" ]] ; then
-    podman login \
-        --username "${DRYCC_REGISTRY_USERNAME}" \
-        --password "${DRYCC_REGISTRY_PASSWORD}" \
-        "${DRYCC_REGISTRY_HOST}" \
-        --tls-verify=false > /dev/null
-else
-    # Start registry proxy
-    DRYCC_REGISTRY_PROXY_HOST="${DRYCC_REGISTRY_PROXY_HOST:?DRYCC_REGISTRY_PROXY_HOST env required}"
-    DRYCC_REGISTRY_PROXY_PORT=$(echo "${DRYCC_REGISTRY_PROXY_HOST}" | awk -F ':' '{print $2}')
-    caddy_command=(caddy reverse-proxy
-        --from ":${DRYCC_REGISTRY_PROXY_PORT}"
-        --to "${DRYCC_REGISTRY_HOST}")
-    if [[ ${log_level} != "debug" ]] ; then
-        "${caddy_command[@]}" > /dev/null 2>&1 &
-    else
-        "${caddy_command[@]}" 2>&1 &
+# The platform builder is the default. A project descriptor may name its own
+# builder; the user's choice wins (the build script always passes --builder so
+# pack must be told explicitly, it will not read the descriptor itself).
+platform_builder=$(< /etc/imagebuilder/buildpacks tr -d '[:space:]')
+pack_builder="${platform_builder}"
+if [[ -f project.toml ]]; then
+    custom_builder=$(yq -p=toml '.build.builder // .io.buildpacks.builder // ""' project.toml)
+    if [[ -n "${custom_builder}" ]]; then
+        pack_builder="${custom_builder}"
     fi
-    waiting_process caddy
-    podman login \
-        --username "${DRYCC_REGISTRY_USERNAME}" \
-        --password "${DRYCC_REGISTRY_PASSWORD}" \
-        "${DRYCC_REGISTRY_PROXY_HOST}" \
-        --tls-verify=false > /dev/null
+fi
+# A builder reference is a single image name; anything with whitespace or
+# other characters is a descriptor trying to smuggle extra pack flags
+# (--trust-builder, --volume, ...) through word splitting.
+if [[ ! "${pack_builder}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
+    echo "invalid builder reference in project.toml: '${pack_builder}'" >&2
+    exit 1
+fi
+
+# Registry access goes through a local authenticating gateway (see
+# /imagebuilder/registry). The gateway holds the real registry credential;
+# pack/podman authenticate with a random per-build credential, so a compromised
+# build only ever reaches a worthless value.
+export LOG_LEVEL="${log_level}"
+gateway_env=$(/imagebuilder/registry)
+eval "${gateway_env}"
+
+podman login \
+    --username "${GATEWAY_USER}" \
+    --password "${GATEWAY_PASS}" \
+    "${GATEWAY_HOST}" \
+    --tls-verify=false > /dev/null
+
+# The real credential is not needed by any build child process after the
+# gateway is running.
+unset DRYCC_REGISTRY_USERNAME DRYCC_REGISTRY_PASSWORD
+
+# off-cluster image references are rewritten onto the local gateway so the push
+# goes through it; the builder records the original reference for node-side
+# pulls, so this rewrite only affects where this Job pushes.
+if [[ "${DRYCC_REGISTRY_LOCATION}" == "off-cluster" ]] ; then
+    IMAGE_NAME="${GATEWAY_HOST}/${REPO_PREFIX}:${IMAGE_TAG:-}"
 fi
 
 # create global build-arg
@@ -151,6 +184,18 @@ if [[ "${DRYCC_STACK}" == "container" ]] ; then
             build=$(cat < "$dryccfile" | yq .build -o json)
             if [[ "$build" != "null" ]]; then
                 dockerfile=$(echo "$build" | jq -r '.docker // "Dockerfile"')
+                # Both values come from application-controlled YAML. They are
+                # passed as single argv entries, but a leading '-' or embedded
+                # whitespace still signals an attempt to smuggle podman flags.
+                if [[ ! "${ptype}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    echo "invalid ptype in .drycc: '${ptype}'" >&2
+                    exit 1
+                fi
+                if [[ "${dockerfile}" =~ (^|[[:space:]])- ]] || [[ "${dockerfile}" =~ [[:space:]] ]] \
+                    || [[ "${dockerfile}" == *..* ]]; then
+                    echo "invalid Dockerfile path in .drycc: '${dockerfile}'" >&2
+                    exit 1
+                fi
                 if [[ "${ptype}" == "web" ]]; then
                     image="${IMAGE_NAME}"
                 else
@@ -188,26 +233,41 @@ else
     image_base_name=$(echo "${IMAGE_NAME}" | sed -s "s#:${image_tag}##g")
     image_cache_name="${image_base_name}":cache
     image_latest_name="${image_base_name}":latest
-    pack_build="pack build ${IMAGE_NAME} \
-            --builder ${pack_builder} \
-            --trust-builder \
-            --env DRYCC_APP=${drycc_app} \
-            --docker-host ${DOCKER_HOST} \
-            --previous-image ${image_latest_name} \
-            --publish \
-            --cache-image ${image_cache_name} \
-            --tag ${image_latest_name} \
-            --default-process web \
-            --env-file ${envfile} \
-            --network host"
+    # Trust decision: the platform builder runs pack's trusted creator flow with
+    # its embedded lifecycle; any other builder runs the untrusted five-phase
+    # flow, where the privileged phases use the platform lifecycle image.
+    # The command is built as an argv array so descriptor/settings values stay
+    # single arguments and cannot inject extra pack flags.
+    pack_cmd=(pack build "${IMAGE_NAME}" --builder "${pack_builder}")
+    if [[ "${pack_builder}" == "${platform_builder}" ]]; then
+        pack_cmd+=(--trust-builder)
+    else
+        pack_lifecycle=$(< /etc/imagebuilder/lifecycle tr -d '[:space:]')
+        if [[ -z "${pack_lifecycle}" ]]; then
+            echo "empty lifecycle reference in /etc/imagebuilder/lifecycle" >&2
+            exit 1
+        fi
+        pack_cmd+=(--lifecycle-image "${pack_lifecycle}")
+    fi
+    pack_cmd+=(
+        --env "DRYCC_APP=${drycc_app}"
+        --docker-host "${DOCKER_HOST}"
+        --previous-image "${image_latest_name}"
+        --publish
+        --cache-image "${image_cache_name}"
+        --tag "${image_latest_name}"
+        --default-process web
+        --env-file "${envfile}"
+        --network host
+    )
     # fix(pack): PACK_VOLUME_KEY is unset
     PACK_VOLUME_KEY=${drycc_app}
     export PACK_VOLUME_KEY
     if [[ $log_level == "debug" ]] ; then
-        pack_build="$pack_build --verbose"
+        pack_cmd+=(--verbose)
     fi
     if [[ -f .clear-cache ]]; then
-        pack_build="$pack_build --clear-cache"
+        pack_cmd+=(--clear-cache)
     fi
-    $pack_build
+    run_scrubbed "${pack_cmd[@]}"
 fi

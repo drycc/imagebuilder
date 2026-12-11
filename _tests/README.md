@@ -132,9 +132,15 @@ skip: a green run must mean the real builds happened.
 ### L2 scenarios
 
 Core: `container-build-offcluster`, `container-build-oncluster` (real caddy
-proxy), `container-multiptype`, `tar-fetch-build` (real rclone S3 fetch →
-real build), `container-build-failure` (broken Dockerfile → no manifest),
-`chart-config` (`helm template`-rendered ConfigMap consumed by a real run).
+proxy), `container-build-bearer` (real token-authenticated registry:2 + the
+self-contained RS256 token server), `container-multiptype`, `tar-fetch-build`
+(real rclone S3 fetch → real build), `container-build-failure` (broken
+Dockerfile → no manifest), `container-build-admin-api-blocked` (a malicious
+RUN cannot reach Caddy's admin API and read the gateway credential),
+`container-build-env-scrub` (bare `.build-arg` names resolve to empty, so
+secrets in the job environment are never handed to the build),
+`gateway-path-scope` (writes to another repo, URL-encoded traversal and
+dot-dot paths are all rejected by the gateway), `chart-config` (`helm template`-rendered ConfigMap consumed by a real run).
 
 Extended: `buildpack-build`, `buildpack-clear-cache` — real `pack build
 --publish` against a minimal locally-built CNB builder (busybox stack +

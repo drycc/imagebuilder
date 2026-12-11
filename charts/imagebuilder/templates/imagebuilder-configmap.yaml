@@ -6,6 +6,7 @@ metadata:
     heritage: drycc
 data:
   buildpacks: "{{.Values.imageRegistry}}/{{.Values.imageOrg}}/buildpacks:{{.Values.codename}}"
+  lifecycle: "{{.Values.imageRegistry}}/{{.Values.imageOrg}}/lifecycle:{{.Values.codename}}"
   auths.json: |
     {
         "auths": {

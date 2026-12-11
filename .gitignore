@@ -1,2 +1,5 @@
 .vscode/
 _tests/.artifacts/
+
+# Python bytecode from the token fixture
+__pycache__/

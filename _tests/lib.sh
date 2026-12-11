@@ -397,6 +397,60 @@ exit 0
 EOF
   chmod 0755 "$rclone_double"
 
+  local curl_double="$DOUBLES/curl"
+  cat > "$curl_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-curl.log"
+printf '%s\n' "$@" >> "$state/calls-curl.log.detail"
+
+# The gateway probes GET /v2/ against the upstream in two shapes: a status
+# probe (-s -o /dev/null -w '%{http_code}', HTTPS first then HTTP) and a header
+# probe (-sI on the selected scheme). The upstream is a plain-HTTP registry
+# here, so HTTPS probes answer 000 and HTTP probes answer the challenge (from
+# $state/probe/auth-header when prepared, otherwise an anonymous 200). The
+# gateway readiness probe (GET on the loopback gateway) answers 401 only when
+# the caddy double registered (proc-caddy marker), so a failed caddy startup
+# fails readiness.
+if printf '%s' "$*" | grep -q "/v2/"; then
+  if printf '%s' "$*" | grep -qE "127\.0\.0\.1:[0-9]+/v2/"; then
+    if [ "$1" = "-s" ] && [ -f "$state/proc-caddy" ]; then
+      echo 401
+    fi
+    exit 0
+  fi
+  https_probe=false
+  if printf '%s' "$*" | grep -q "https://"; then
+    https_probe=true
+  fi
+  if printf '%s' "$*" | grep -q "http_code"; then
+    if [ "$https_probe" = "true" ]; then
+      echo 000
+    elif [ -f "$state/probe/auth-header" ]; then
+      echo 401
+    else
+      echo 200
+    fi
+    exit 0
+  fi
+  if [ "$1" = "-sI" ]; then
+    if [ "$https_probe" = "true" ]; then
+      exit 0
+    fi
+    if [ -f "$state/probe/auth-header" ]; then
+      printf 'HTTP/1.1 401 Unauthorized\n'
+      cat "$state/probe/auth-header"
+      printf '\n'
+    else
+      printf 'HTTP/1.1 200 OK\n\n'
+    fi
+    exit 0
+  fi
+fi
+exit 0
+EOF
+  chmod 0755 "$curl_double"
+
   local caddy_double="$DOUBLES/caddy"
   cat > "$caddy_double" <<'EOF'
 #!/usr/bin/env bash
@@ -404,20 +458,68 @@ state=${DOUBLES_STATE:?DOUBLES_STATE required}
 printf '%s\n' "$*" >> "$state/calls-caddy.log"
 printf '%s\n' "$@" >> "$state/calls-caddy.log.detail"
 
-if [ "$1" = "reverse-proxy" ]; then
-  if [ -f "$state/rc-caddy" ]; then
-    exit "$(cat "$state/rc-caddy")"
-  fi
-  # Print the startup line BEFORE the markers so a scenario that waits for
-  # the marker can safely read the log afterwards.
-  echo "caddy double listening"
-  : > "$state/proc-caddy"
-  : > "$state/caddy-printed"
-  exec /usr/bin/sleep 30
-fi
+case "$1" in
+  hash-password)
+    # deterministic stand-in for a bcrypt hash
+    echo '$2a$14$fakehashfakehashfakehashfakehashfakehashfakehashfake00'
+    exit 0
+    ;;
+  run)
+    # record the generated Caddyfile and the exported gateway env so
+    # scenarios can assert on them
+    config=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--config" ]; then config="$arg"; fi
+      prev="$arg"
+    done
+    if [ -n "$config" ] && [ -f "$config" ]; then
+      cp "$config" "$state/Caddyfile"
+    fi
+    {
+      echo "GATEWAY_AUTH=${GATEWAY_AUTH:-}"
+      echo "GATEWAY_HASH=${GATEWAY_HASH:-}"
+      echo "GATEWAY_CHALLENGE=${GATEWAY_CHALLENGE:-}"
+      echo "GATEWAY_TOKEN_QUERY=${GATEWAY_TOKEN_QUERY:-}"
+    } >> "$state/gateway-env.log"
+    if [ -f "$state/rc-caddy" ]; then
+      exit "$(cat "$state/rc-caddy")"
+    fi
+    echo "caddy double listening"
+    : > "$state/proc-caddy"
+    : > "$state/caddy-printed"
+    exec /usr/bin/sleep 30
+    ;;
+  reverse-proxy)
+    if [ -f "$state/rc-caddy" ]; then
+      exit "$(cat "$state/rc-caddy")"
+    fi
+    # Print the startup line BEFORE the markers so a scenario that waits for
+    # the marker can safely read the log afterwards.
+    echo "caddy double listening"
+    : > "$state/proc-caddy"
+    : > "$state/caddy-printed"
+    exec /usr/bin/sleep 30
+    ;;
+esac
 exit 0
 EOF
   chmod 0755 "$caddy_double"
+
+  local openssl_double="$DOUBLES/openssl"
+  cat > "$openssl_double" <<'EOF'
+#!/usr/bin/env bash
+# deterministic stand-in for `openssl rand` so gateway credentials are stable
+if [ "$1" = "rand" ]; then
+  case "$2" in
+    -hex) echo "deadbeefcafe1234" ;;
+    -base64) echo "cmFuZG9tLXNlY3JldC1wYXNz" ;;
+    *) echo "deadbeef" ;;
+  esac
+fi
+exit 0
+EOF
+  chmod 0755 "$openssl_double"
 
   local pack_double="$DOUBLES/pack"
   cat > "$pack_double" <<'EOF'
@@ -534,6 +636,80 @@ stop_local_registry() {
   podman rm -f "$REGISTRY_NAME" > /dev/null 2>&1 || true
 }
 
+# start_bearer_registry: a registry:2 with token authentication, backed by a
+# minimal RS256 token server (fixtures/token/server.py). Exports
+# BEARER_REG_HOST (the registry address). The registry challenges clients
+# with a Bearer realm pointing at the token server, and validates issued
+# tokens against the self-signed certificate's public key.
+BEARER_REGISTRY_NAME="imagebuilder-e2e-bearer-registry"
+BEARER_TOKEN_NAME="imagebuilder-e2e-token-server"
+BEARER_TMP=""
+start_bearer_registry() {
+  local reg_port token_port reg_host token_host
+  reg_port=$(free_port)
+  token_port=$(free_port)
+  reg_host="127.0.0.1:${reg_port}"
+  token_host="127.0.0.1:${token_port}"
+  BEARER_TMP=$(mktemp -d "${E2E_TMP}/bearer-registry.XXXXXX")
+  BEARER_REG_HOST="$reg_host"
+
+  # key pair + self-signed certificate; the registry verifies token
+  # signatures against the certificate's public key.
+  openssl genrsa -out "${BEARER_TMP}/token.key" 2048 > /dev/null 2>&1
+  openssl req -new -x509 -key "${BEARER_TMP}/token.key" -out "${BEARER_TMP}/token.crt" \
+    -days 1 -subj "/CN=e2e-token-service" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,digitalSignature,keyCertSign" > /dev/null 2>&1
+
+  # token server (host network so the registry and clients reach it)
+  podman rm -f "$BEARER_TOKEN_NAME" > /dev/null 2>&1 || true
+  if ! podman run -d --name "$BEARER_TOKEN_NAME" --network host \
+    -v "${BEARER_TMP}/token.key:/tmp/e2e-token.key:Z" \
+    -v "${BEARER_TMP}/token.crt:/token.crt:Z" \
+    -v "$SCRIPT_DIR/fixtures/token/server.py:/token/server.py:Z" \
+    -e TOKEN_USER=e2e-user -e TOKEN_PASS=e2e-pass \
+    -e TOKEN_PORT="${token_port}" -e TOKEN_ISSUER="e2e-token-service" \
+    -e TOKEN_SERVICE="token-service" -e TOKEN_CERT=/token.crt \
+    "${DEV_REGISTRY}/drycc/python-dev:latest" python3 /token/server.py; then
+    fail "token server container failed to start (image pull / startup)"
+  fi
+  # The registry's /v2/ challenge is answered even when the token server is
+  # down; verify the token server itself responds to a credential request.
+  local code
+  if ! wait_for 30 curl -fsS -u e2e-user:e2e-pass \
+      "http://${token_host}/token?service=token-service" > /dev/null 2>&1; then
+    podman logs "$BEARER_TOKEN_NAME" >&2
+    fail "token server did not become ready at ${token_host}"
+  fi
+
+  # registry with token auth
+  podman rm -f "$BEARER_REGISTRY_NAME" > /dev/null 2>&1 || true
+  podman run -d --name "$BEARER_REGISTRY_NAME" --network host \
+    -e "REGISTRY_HTTP_ADDR=:${reg_port}" \
+    -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
+    -e "REGISTRY_AUTH=token" \
+    -e "REGISTRY_AUTH_TOKEN_REALM=http://${token_host}/token" \
+    -e "REGISTRY_AUTH_TOKEN_SERVICE=token-service" \
+    -e "REGISTRY_AUTH_TOKEN_ISSUER=e2e-token-service" \
+    -e "REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE=/token.crt" \
+    -v "${BEARER_TMP}/token.crt:/token.crt:Z" \
+    docker.io/library/registry:2 > /dev/null
+
+  # A 401 Bearer challenge on the anonymous /v2/ probe is the healthy state.
+  local code
+  wait_for 10 curl -s -o /dev/null "http://${reg_host}/v2/" > /dev/null 2>&1 || true
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://${reg_host}/v2/" || echo 000)
+  [ "$code" = "401" ] || fail "bearer registry /v2/ must challenge anonymously (got ${code})"
+  curl -sI "http://${reg_host}/v2/" 2>/dev/null | grep -qi '^www-authenticate: *bearer' \
+    || fail "bearer registry challenge must advertise Bearer auth"
+  log "bearer registry ready at ${reg_host} (token server ${token_host})"
+}
+
+stop_bearer_registry() {
+  podman rm -f "$BEARER_REGISTRY_NAME" "$BEARER_TOKEN_NAME" > /dev/null 2>&1 || true
+  [ -n "$BEARER_TMP" ] && rm -rf "$BEARER_TMP"
+}
+
 # start_s3_fixture: serves $E2E_TMP/s3 over the rclone S3 server on a free
 # port; exports S3_PORT/S3_URL/S3_KEY/S3_SECRET.
 start_s3_fixture() {
@@ -599,6 +775,28 @@ assert_manifest() {
   fi
 }
 
+# assert_manifest_bearer <reg-host> <repo> <tag>: assert a manifest exists on
+# a token-authenticated registry, exchanging the e2e credentials for a token
+# with the repository scope first.
+assert_manifest_bearer() {
+  local reg=$1 repo=$2 tag=$3 code
+  # The bearer token server address comes from the registry's own challenge,
+  # so the helper does not depend on harness globals.
+  local realm token
+  realm=$(curl -sI "http://${reg}/v2/" 2>/dev/null \
+    | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
+  token=$(curl -s -u e2e-user:e2e-pass "${realm}?service=token-service&scope=repository:${repo}:pull,push" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("token",""))')
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${token}" \
+    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "http://${reg}/v2/${repo}/manifests/${tag}")
+  if [ "$code" != "200" ]; then
+    printf 'assert_manifest_bearer FAILED: http %s for %s/%s:%s\n' "$code" "$reg" "$repo" "$tag" >&2
+    return 1
+  fi
+}
+
 # assert_manifest_absent <reg-host> <repo> <tag>: the tag is NOT served.
 assert_manifest_absent() {
   local reg=$1 repo=$2 tag=$3 code
@@ -645,6 +843,7 @@ new_e2e_scenario() {
 # on it.
 prepare_etc() {
   printf '%s/drycc/buildpacks:%s\n' "$DEV_REGISTRY" "$CODENAME" > "$E2E_ETC/buildpacks"
+  printf '%s/drycc/lifecycle:%s\n' "$DEV_REGISTRY" "$CODENAME" > "$E2E_ETC/lifecycle"
   {
     printf 'unqualified-search-registries = ["%s"]\n' "$REG_HOST"
     printf '\n[[registry]]\n'
