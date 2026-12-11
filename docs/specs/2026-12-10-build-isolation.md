@@ -6,6 +6,8 @@ off-cluster registries, trust selection (Section 5) and the env -i whitelist
 (Section 8) are implemented in `rootfs/imagebuilder/build`. Covered by the
 functional suite (`registry-oncluster-proxy`, `registry-gateway-bearer`,
 `buildpack-custom-builder`) and the e2e suite (`container-build-bearer`).
+Nested build containers additionally run under gVisor (runsc) — see Section
+12 item 5.
 Pending: the Dockerfile `/opt/drycc` hardening (Section 9) and the Job
 `seccompProfile` (Section 12).
 
@@ -287,7 +289,18 @@ Mitigations already present or to add:
    (given the `mount --make-rshared /` privilege requirement) must be verified
    and recorded as an explicit assumption.
 4. **NetworkPolicy** already denies private ranges, so a successful escape
-   still cannot reach cluster-internal services.
+   still cannot reach cluster-internal services. The IPv4 public-egress rule
+   also excludes link-local (169.254.0.0/16), so build code cannot reach the
+   cloud metadata service (169.254.169.254) and its node IAM credentials.
+5. **gVisor (runsc)**: nested build containers run under runsc — podman build
+   RUN steps via `--isolation=oci`, pack phase containers via the podman
+   service — so untrusted build code reaches a userspace kernel (Sentry), not
+   the host kernel. This severs the direct kernel-LPE path; a sandbox escape
+   lands on the unprivileged Pod user and still needs a second, independent
+   step to reach the node. The runsc wrapper pins `--overlay2=none` (buildah
+   layer commits), `--ignore-cgroups` (rootless), and `--network=host`
+   (netstack has no usable nested interface). Note `/tmp` inside a build step
+   is an in-memory tmpfs that does not persist across RUN steps.
 
 The socket in the main container is only reachable after a successful escape;
 even then, the credential file it can read is scoped by the trust flow
