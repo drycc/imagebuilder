@@ -12,12 +12,17 @@ CONTAINERS_CONFIG_DIR="${HOME}"/.config/containers
 mkdir -p "${CONTAINERS_CONFIG_DIR}"
 from_registries_file="/etc/imagebuilder/registries.conf"
 cp -rf /opt/drycc/podman/etc/containers/* "${CONTAINERS_CONFIG_DIR}"
-# Route nested build containers through gVisor by rewriting only the runtime
-# key in the stack's own containers.conf. Overwriting the whole file would
-# drop the stack's conmon_path/helper_binaries_dir/network settings and break
-# container startup, so edit the single value in place instead.
-sed -i -E 's|^runtime[[:space:]]*=.*|runtime = "/usr/local/bin/runsc-wrapper"|' \
-    "${CONTAINERS_CONFIG_DIR}/containers.conf"
+# Route nested build containers through gVisor. The stack ships a full
+# containers.conf (conmon_path, helper_binaries_dir, network), so rewrite only
+# the runtime value to keep those; where no stack config exists (minimal test
+# image), create a minimal one instead of failing the copy.
+if [ -f "${CONTAINERS_CONFIG_DIR}/containers.conf" ]; then
+    sed -i -E 's|^runtime[[:space:]]*=.*|runtime = "/usr/local/bin/runsc-wrapper"|' \
+        "${CONTAINERS_CONFIG_DIR}/containers.conf"
+else
+    printf '[engine]\nruntime = "/usr/local/bin/runsc-wrapper"\n' \
+        > "${CONTAINERS_CONFIG_DIR}/containers.conf"
+fi
 if [ -f "${from_registries_file}" ]; then
     install -D  "${from_registries_file}" "${CONTAINERS_CONFIG_DIR}"/registries.conf
 fi
