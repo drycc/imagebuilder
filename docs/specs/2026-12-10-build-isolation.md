@@ -12,8 +12,10 @@ Trust selection (Section 5), the env -i whitelist (Section 8), and nested
 gVisor execution (Section 12 item 5) are preserved. `prebuild` retains its
 chown/gosu behavior but no longer makes the root mount rshared; the outer
 build container remains privileged.
+Builder Job rendering and the integrated Kubernetes acceptance are complete;
+see `../plans/2026-12-12-imagebuilder-credential-isolation-results.md`.
 Pending outside this role split: Dockerfile `/opt/drycc` hardening
-(Section 9), builder Job rendering, and the Job `seccompProfile` (Section 12).
+(Section 9) and the Job `seccompProfile` (Section 12).
 
 ## 1. Goal
 
@@ -378,7 +380,7 @@ Each phase ships independently and is testable on its own.
       1, and denies cross-repository reads/writes, `_catalog`, and traversal.
 - [x] On-cluster HTTPS uses `drycc-registry:5000` and the mounted CA with no
       HTTP fallback; off-cluster Basic/Bearer behavior remains supported.
-- [ ] No `project.toml` builder → platform builder used with `--trust-builder`.
+- [x] No `project.toml` builder → platform builder used with `--trust-builder`.
 - [ ] `project.toml` with a custom builder → untrusted flow with the drycc
       lifecycle image; privileged phases run the drycc lifecycle.
 - [ ] A `project.toml` builder containing whitespace or extra flags is rejected
@@ -387,14 +389,17 @@ Each phase ships independently and is testable on its own.
       rejected (no argv injection into podman build).
 - [ ] A pack known-trusted builder → creator flow without an explicit
       `--trust-builder` flag (pack resolves it automatically).
-- [ ] `.build-arg` containing a bare `DRYCC_REGISTRY_PASSWORD` line yields an
+- [x] `.build-arg` containing a bare `DRYCC_REGISTRY_PASSWORD` line yields an
       empty value in the build environment (env -i), not the secret.
-- [ ] A compromised build cannot read the real registry credential from any
-      container it can reach.
-- [ ] The caddy admin API (`localhost:2019`) is unreachable from a build
+- [x] A compromised build cannot read the real registry credential from any
+      container it can reach (constructed-Job environment, files and mounts).
+- [x] The caddy admin API (`localhost:2019`) is unreachable from a build
       container; loading a config that prints `GATEWAY_AUTH` fails.
+- [x] A stolen build credential is rejected by the real registry and scoped to
+      the current app repo in the integrated on-cluster Basic flow.
 - [ ] A stolen build credential is rejected by the real registry and scoped to
-      the current app repo (Basic and Bearer).
+      the current app repo in a rootful off-cluster Bearer build (only the
+      rootless real-gateway Bearer check and L1 coverage are available).
 - [ ] `seccompProfile: RuntimeDefault` does not break rootless podman builds.
 
 ## 15. Accepted Residual Risks
@@ -411,3 +416,23 @@ Each phase ships independently and is testable on its own.
   app repository until the Job terminates. It cannot read `_catalog`, traverse
   paths, or access another repository; the gateway and Job lifetimes bound its
   usefulness.
+
+## 16. Integrated Kubernetes acceptance
+
+The authoritative Task 4 run used the reviewed registry chart/image,
+imagebuilder production image, and builder chart plus the real
+`newImagebuilderJob` constructor in an isolated `lvm-mn` namespace. All 24
+required rows passed, including real source fetch/extract, gateway readiness,
+ordinary-upgrade certificate reuse, CA-verified HTTPS with wrong-CA/no-fallback
+failure, current/cross-repository policy, container and trusted buildpack
+builds, gVisor, multi-ptype, latest/cache and previous-image reuse, success and
+failure native-sidecar lifecycles, build-log selection, role-scoped Secret
+absence, unchanged release names, and fresh-pull archive inspection (expected
+RUN marker and exactly 65536 bytes).
+
+The full matrix, exact commands, evidence paths, cleanup proof, and unexecuted
+coverage are in
+`../plans/2026-12-12-imagebuilder-credential-isolation-results.md`.
+Destructive CA rotation, rootful off-cluster Bearer builds, untrusted custom
+lifecycle variants, clear-cache, the production builder stack, Kata/seccomp and
+other runners are explicitly not claimed by that run.
