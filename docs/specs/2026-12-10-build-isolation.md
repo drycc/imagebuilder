@@ -421,21 +421,28 @@ Each phase ships independently and is testable on its own.
 
 The authoritative Task 4 run used the reviewed registry chart/image,
 imagebuilder production image, and builder chart plus the real
-`newImagebuilderJob` constructor in an isolated `lvm-mn` namespace. All 24
+`newImagebuilderJob` constructor in an isolated `lvm-mn` namespace. All 27
 required rows passed, including real source fetch/extract, gateway readiness,
-ordinary-upgrade certificate reuse, CA-verified HTTPS with wrong-CA/no-fallback
-failure, current/cross-repository policy, container and trusted buildpack
-builds, gVisor, multi-ptype, latest/cache and previous-image reuse, success and
+a deliberate post-main-start Caddy SIGTERM followed by restart/authenticated
+recovery and native-sidecar teardown, ordinary-upgrade certificate reuse,
+CA-verified HTTPS with wrong-CA/no-fallback failure,
+current/cross-repository policy, container and trusted buildpack builds,
+gVisor, multi-ptype, latest/cache and previous-image reuse, success and
 failure native-sidecar lifecycles, build-log selection, role-scoped Secret
-absence, unchanged release names, and fresh-pull archive inspection (expected
-RUN marker and exactly 65536 bytes).
+absence, unchanged release names, fresh source/image SHA-256 equality, and
+fresh-pull archive inspection (expected RUN marker and exactly 65536 bytes).
 
 No-fallback acceptance is protocol-sensitive: a deliberate plaintext HTTP
 canary proves that the real registry emits an HTTP-to-HTTPS log marker, and a
 separate wrong-CA-only registry log window must contain zero such attempts.
 The second build must explicitly restore SBOM data from the previous image and
-completely reuse its app layers before the previous-image row can pass. EXIT
-cleanup is independently queried afterward; preserved evidence includes the
+completely reuse its app layers before the previous-image row can pass. The
+mid-run scenario captures the prior gateway termination and previous logs while
+the restarted gateway is ready and main is still running, then separately
+requires a successful terminal Job and final sidecar teardown. Source/image
+hashes are generated and compared on every run rather than inherited from an
+older evidence directory. EXIT cleanup is independently queried afterward;
+preserved evidence includes the
 exact commands, raw outputs, return codes, and zero/no-match counts for every
 namespace, port-forward, temporary-container, local/loaded-image,
 work-directory, and node-archive-cache class.
