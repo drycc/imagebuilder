@@ -430,8 +430,18 @@ failure native-sidecar lifecycles, build-log selection, role-scoped Secret
 absence, unchanged release names, and fresh-pull archive inspection (expected
 RUN marker and exactly 65536 bytes).
 
-The full matrix, exact commands, evidence paths, cleanup proof, and unexecuted
-coverage are in
+No-fallback acceptance is protocol-sensitive: a deliberate plaintext HTTP
+canary proves that the real registry emits an HTTP-to-HTTPS log marker, and a
+separate wrong-CA-only registry log window must contain zero such attempts.
+The second build must explicitly restore SBOM data from the previous image and
+completely reuse its app layers before the previous-image row can pass. EXIT
+cleanup is independently queried afterward; preserved evidence includes the
+exact commands, raw outputs, return codes, and zero/no-match counts for every
+namespace, port-forward, temporary-container, local/loaded-image,
+work-directory, and node-archive-cache class.
+
+The full matrix, exact commands, fresh evidence paths, independently auditable
+cleanup proof, and unexecuted coverage are in
 `../plans/2026-12-12-imagebuilder-credential-isolation-results.md`.
 Destructive CA rotation, rootful off-cluster Bearer builds, untrusted custom
 lifecycle variants, clear-cache, the production builder stack, Kata/seccomp and
