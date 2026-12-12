@@ -44,9 +44,10 @@ fi
 SCENARIOS=(
   prebuild-drops-privileges
   prebuild-image-default
-  prebuild-mount-rshared
+  prebuild-no-rshared
   prebuild-requires-drycc-uid
   build-container-default
+  build-only-external-gateway
   build-container-oci-isolation
   build-container-failure
   build-container-skip-existing
@@ -61,10 +62,14 @@ SCENARIOS=(
   build-container-dockerfile-injection-rejected
   get-object-success
   get-object-waits-for-storage
-  tar-fetch-extract
-  registry-oncluster-proxy
+  fetch-source-extract-cleanup
+  build-only-rejects-source-input
+  registry-oncluster-tls
+  registry-oncluster-no-http-fallback
   registry-gateway-bearer
-  registry-proxy-required
+  registry-foreground-pid1
+  registry-loopback-required
+  build-gateway-required
   caddy-start-failure
   debug-log-level
   pack-builder-config
@@ -79,9 +84,6 @@ SCENARIOS=(
 )
 
 scenario_prebuild_drops_privileges() {
-  if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
-    skip_scenario "SKIP_PREBUILD=1 (mount would fail before the gosu drop)"
-  fi
   new_scenario_env prebuild-drops-privileges
   run_prebuild id
   assert_eq 0 "$BUILD_RC" "prebuild exit code"
@@ -94,9 +96,6 @@ scenario_prebuild_image_default() {
   # them as ENV so prebuild still drops privileges. Unlike run_prebuild, this
   # subshell deliberately does NOT export them, so the only possible source
   # is the container's initial environment (Dockerfile ENV).
-  if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
-    skip_scenario "SKIP_PREBUILD=1 (mount would fail after the guards)"
-  fi
   new_scenario_env prebuild-image-default
   local out="$E2E_TMP/$SCEN.out"
   BUILD_RC=0
@@ -112,13 +111,12 @@ scenario_prebuild_image_default() {
   assert_contains "gid=1001" "$out" "gosu dropped to the image default gid"
 }
 
-scenario_prebuild_mount_rshared() {
-  if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
-    skip_scenario "SKIP_PREBUILD=1 (cannot mount --make-rshared / here)"
-  fi
-  new_scenario_env prebuild-mount-rshared
+scenario_prebuild_no_rshared() {
+  new_scenario_env prebuild-no-rshared
+  install_doubles
   run_prebuild true
-  assert_eq 0 "$BUILD_RC" "prebuild exit code after rshared mount"
+  assert_eq 0 "$BUILD_RC" "prebuild succeeds without mount capability"
+  assert_call_not_contains mount "--make-rshared /" "root mount propagation is never changed"
 }
 
 scenario_prebuild_requires_drycc_uid() {
@@ -171,6 +169,24 @@ scenario_build_container_default() {
     "push after build"
   assert_contains "podman version 99.0" "$E2E_TMP/$SCEN.out" "reexec retry visible"
   assert_not_contains "failed" "$E2E_TMP/$SCEN.out" "no failure text"
+}
+
+scenario_build_only_external_gateway() {
+  new_scenario_env build-only-external-gateway
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+  install_doubles
+  run_build \
+    "GATEWAY_HOST=127.0.0.1:5556" \
+    "GATEWAY_USER=external-user" \
+    "GATEWAY_PASS=external-pass"
+  assert_eq 0 "$BUILD_RC" "build needs no long-lived registry or storage secret"
+  assert_call_contains podman \
+    "login --username external-user --password external-pass 127.0.0.1:5556 --tls-verify=false" \
+    "builder-provided gateway credential and endpoint are consumed unchanged"
+  assert_call_contains podman \
+    "push 127.0.0.1:5556/drycc/testapp:git-abc123 --tls-verify=false" \
+    "off-cluster image is rewritten onto the external gateway"
+  assert_call_not_contains caddy "run " "build-only role never starts Caddy"
 }
 
 scenario_build_container_oci_isolation() {
@@ -274,8 +290,8 @@ scenario_exit_trap_cleanup() {
   install_doubles
   run_build
   assert_eq 0 "$BUILD_RC" "successful build exit code"
-  assert_call_contains pkill "caddy" "exit trap kills caddy"
-  assert_call_contains pkill "podman" "exit trap kills podman"
+  assert_call_not_contains pkill "caddy" "build-only role never kills the external gateway"
+  assert_call_contains pkill "podman" "exit trap stops its own podman service"
 
   new_scenario_env exit-trap-cleanup
   copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
@@ -283,8 +299,8 @@ scenario_exit_trap_cleanup() {
   echo 1 > "$STATE/rc-podman-build"
   run_build
   assert_not_zero "$BUILD_RC" "failing build exit code"
-  assert_call_contains pkill "caddy" "exit trap still kills caddy on failure"
-  assert_call_contains pkill "podman" "exit trap still kills podman on failure"
+  assert_call_not_contains pkill "caddy" "failed builds leave the external gateway alone"
+  assert_call_contains pkill "podman" "exit trap still stops podman on failure"
 }
 
 scenario_build_container_buildarg() {
@@ -336,7 +352,10 @@ scenario_get_object_success() {
   assert_call_contains rclone "secret_access_key=secret" "secret key"
   assert_call_contains rclone "endpoint=http://s3.example.com" "endpoint"
   assert_call_contains rclone "force_path_style=true" "path style"
-  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz /tmp/app.tgz" "copy source and destination"
+  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz /tmp/custom-source.tgz" \
+    "caller-selected destination is honored"
+  assert_file_absent "$SCEN_HOME/.config/rclone/rclone.conf" \
+    "storage configuration is removed after the transfer"
   assert_not_contains "waiting for object storage" "$E2E_TMP/$SCEN.out" "no retry needed"
 }
 
@@ -352,8 +371,25 @@ scenario_get_object_waits_for_storage() {
   assert_call_contains rclone "copyto storage:bucket/apps/app.tgz" "copy still runs after retry"
 }
 
-scenario_tar_fetch_extract() {
-  new_scenario_env tar-fetch-extract
+scenario_fetch_source_extract_cleanup() {
+  new_scenario_env fetch-source-extract-cleanup
+  install_doubles
+  local tgz archive
+  tgz=$(pack_fixture_tgz "$SCRIPT_DIR/fixtures/apps/tarball-src")
+  run_fetch_source "RCLONE_FIXTURE_TGZ=$tgz"
+  assert_eq 0 "$BUILD_RC" "source-only role exit code"
+  assert_file_exists /workspace/app-marker.txt "tar extracted into shared workspace"
+  assert_file_exists /workspace/Dockerfile "extracted app has a Dockerfile"
+  archive=$(cat "$STATE/copy-destination")
+  assert_file_absent "$archive" "private source archive is removed"
+  assert_file_absent "$SCEN_HOME/.config/rclone/rclone.conf" \
+    "source role leaves no storage configuration"
+  assert_call_not_contains caddy "run " "source role never starts Caddy"
+}
+
+scenario_build_only_rejects_source_input() {
+  new_scenario_env build-only-rejects-source-input
+  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
   install_doubles
   local tgz
   tgz=$(pack_fixture_tgz "$SCRIPT_DIR/fixtures/apps/tarball-src")
@@ -363,68 +399,80 @@ scenario_tar_fetch_extract() {
     "DRYCC_STORAGE_ACCESSKEY=key" \
     "DRYCC_STORAGE_SECRETKEY=secret" \
     "DRYCC_STORAGE_ENDPOINT=http://s3.example.com" \
-    "DRYCC_STORAGE_PATH_STYLE=true" \
     "DRYCC_STORAGE_BUCKET=bucket"
-  assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_contains rclone "copyto storage:bucket/apps/app.tgz /tmp/app.tgz" "tar fetched"
-  assert_file_exists /workspace/app-marker.txt "tar extracted into workspace"
-  assert_file_exists /workspace/Dockerfile "extracted app has a Dockerfile"
-
-  new_scenario_env tar-fetch-extract
-  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
-  install_doubles
-  run_build
-  assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_not_contains rclone "copyto" "no fetch without TAR_PATH"
+  assert_not_zero "$BUILD_RC" "TAR_PATH belongs only to fetch-source"
+  assert_contains "TAR_PATH is only valid for fetch-source" "$E2E_TMP/$SCEN.out" \
+    "wrong role wiring fails explicitly"
+  assert_call_not_contains rclone "copyto" "build-only role never downloads source"
+  assert_call_not_contains caddy "run " "build-only role never starts Caddy"
+  assert_call_not_contains podman "build ." "rejected source input cannot trigger a build"
 }
 
-scenario_registry_oncluster_proxy() {
-  new_scenario_env registry-oncluster-proxy
-  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+scenario_registry_oncluster_tls() {
+  new_scenario_env registry-oncluster-tls
   install_doubles
-  run_build \
+  mkdir -p "$STATE/probe"
+  : > "$STATE/probe/require-ca"
+  echo 401 > "$STATE/probe/https-code"
+  cat > "$STATE/probe/auth-header" <<'EOF'
+WWW-Authenticate: Basic realm="basic-realm"
+EOF
+  run_registry \
     "DRYCC_REGISTRY_LOCATION=on-cluster" \
-    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
-    "DRYCC_REGISTRY_HOST=registry.internal:5000" \
+    "DRYCC_REGISTRY_HOST=drycc-registry:5000" \
     "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
-  assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_contains caddy "run --config" "caddy runs the gateway config"
-  assert_call_contains caddy "--adapter caddyfile" "caddyfile adapter"
-  assert_call_contains podman \
-    "login --username job-deadbeefcafe1234 --password cmFuZG9tLXNlY3JldC1wYXNz 127.0.0.1:5555 --tls-verify=false" \
-    "login through the gateway with the random credential"
-  assert_call_contains podman \
-    "push 127.0.0.1:5555/drycc/testapp:git-abc123 --tls-verify=false" \
-    "push through the proxy image name"
-  # The generated gateway config scopes writes to the app repo and keeps the
-  # real credential out of the file (it reaches caddy via env only).
-  assert_contains "path /v2/drycc/testapp/*" "$STATE/Caddyfile" "write scoped to the app repo"
-  assert_contains "basic_auth" "$STATE/Caddyfile" "writes require the random credential"
+  assert_eq 0 "$BUILD_RC" "gateway rendered with certificate-verified HTTPS"
+  assert_call_contains curl "--cacert /etc/imagebuilder/tls/ca.crt" \
+    "upstream probe authenticates the mounted public CA"
+  assert_call_contains curl "https://drycc-registry:5000/v2/" "exact on-cluster upstream"
+  assert_call_not_contains curl "http://drycc-registry:5000/v2/" "no plaintext upstream probe"
+  assert_contains "reverse_proxy https://drycc-registry:5000" "$STATE/Caddyfile" \
+    "Caddy uses the exact HTTPS upstream"
+  assert_contains "tls_trust_pool file /etc/imagebuilder/tls/ca.crt" "$STATE/Caddyfile" \
+    "Caddy authenticates the registry certificate"
+  assert_contains "admin off" "$STATE/Caddyfile" "admin API remains disabled"
+  assert_contains "builder-user" "$STATE/Caddyfile" "builder-provided gateway user is used"
+  assert_contains "path /v2/ /v2/drycc/testapp/*" "$STATE/Caddyfile" \
+    "reads are limited to the API ping and current app repository"
+  assert_contains "method GET HEAD OPTIONS" "$STATE/Caddyfile" "read methods are explicit"
+  assert_contains "path /v2/drycc/testapp/*" "$STATE/Caddyfile" "writes use the same repository scope"
+  assert_contains "respond 403" "$STATE/Caddyfile" "catalog, traversal and cross-repository requests deny by default"
   assert_contains 'header_up Authorization "Basic {env.GATEWAY_AUTH}"' "$STATE/Caddyfile" \
-    "upstream credential via env placeholder (fully quoted)"
-  assert_contains "GATEWAY_AUTH=ZTJlLXVzZXI6ZTJlLXBhc3M=" "$STATE/gateway-env.log" \
-    "real credential exported to the gateway only"
+    "real Basic credential reaches Caddy through its private environment"
+  assert_not_contains "Basic ZTJlLXVzZXI6ZTJlLXBhc3M=" "$STATE/Caddyfile" \
+    "real credential never lands in the Caddyfile"
+}
+
+scenario_registry_oncluster_no_http_fallback() {
+  new_scenario_env registry-oncluster-no-http-fallback
+  install_doubles
+  mkdir -p "$STATE/probe"
+  : > "$STATE/probe/require-ca"
+  echo 000 > "$STATE/probe/https-code"
+  echo 200 > "$STATE/probe/http-code"
+  run_registry_sync \
+    "DRYCC_REGISTRY_LOCATION=on-cluster" \
+    "DRYCC_REGISTRY_HOST=drycc-registry:5000" \
+    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
+  assert_not_zero "$BUILD_RC" "failed certificate-verified HTTPS fails the gateway"
+  assert_call_not_contains curl "http://drycc-registry:5000/v2/" \
+    "plaintext HTTP is never attempted as a fallback"
+  assert_call_not_contains caddy "run " "untrusted upstream cannot start the gateway"
 }
 
 scenario_registry_gateway_bearer() {
   new_scenario_env registry-gateway-bearer
-  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
-  # The curl double answers the /v2/ probe with a Bearer challenge so the
-  # gateway renders the token-exchange configuration.
+  install_doubles
+  # The off-cluster HTTP Bearer fixture keeps its existing scheme fallback and
+  # token rewriting behavior; mandatory CA-verified HTTPS is on-cluster only.
   mkdir -p "$STATE/probe"
   cat > "$STATE/probe/auth-header" <<'EOF'
 Www-Authenticate: Bearer realm="https://registry.example.com:5000/service/token",service="token-service"
 EOF
-  install_doubles
-  run_build \
-    "DRYCC_REGISTRY_LOCATION=on-cluster" \
-    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
+  run_registry \
     "DRYCC_REGISTRY_HOST=registry.example.com:5000" \
-    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
-  assert_eq 0 "$BUILD_RC" "build exit code"
-  assert_call_contains podman \
-    "login --username job-deadbeefcafe1234 --password cmFuZG9tLXNlY3JldC1wYXNz 127.0.0.1:5555 --tls-verify=false" \
-    "login through the gateway with the random credential"
+    "IMAGE_NAME=registry.example.com:5000/drycc/testapp:git-abc123"
+  assert_eq 0 "$BUILD_RC" "Bearer gateway rendered"
 
   # The token-exchange handle must be ordered BEFORE the write deny-all, or
   # token requests are answered with 403 (this ordering was a real bug).
@@ -452,59 +500,70 @@ EOF
   fi
 }
 
-scenario_registry_proxy_required() {
-  new_scenario_env registry-proxy-required
-  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+scenario_registry_foreground_pid1() {
+  new_scenario_env registry-foreground-pid1
   install_doubles
-  run_build "DRYCC_REGISTRY_LOCATION=on-cluster"
-  assert_not_zero "$BUILD_RC" "missing proxy host fails the build"
-  assert_contains "DRYCC_REGISTRY_PROXY_HOST env required" "$E2E_TMP/$SCEN.out" \
-    "explicit error message"
-  assert_call_not_contains podman "login " "no login without proxy host"
-  assert_call_not_contains caddy "reverse-proxy" "no caddy without proxy host"
+  run_registry
+  assert_eq 0 "$BUILD_RC" "foreground gateway configuration started"
+  local registry_pid caddy_pid
+  registry_pid=$(cat "$STATE/registry.pid")
+  caddy_pid=$(cat "$STATE/caddy.pid")
+  assert_eq "$registry_pid" "$caddy_pid" "registry execs Caddy without a wrapper/background child"
+  assert_not_contains "GATEWAY_HOST=" "$E2E_TMP/$SCEN.out" \
+    "foreground role emits no shell assignments or credentials"
+  assert_contains "http://127.0.0.1:5555" "$STATE/Caddyfile" \
+    "builder-provided loopback endpoint is bound"
+}
+
+scenario_registry_loopback_required() {
+  new_scenario_env registry-loopback-required
+  install_doubles
+  run_registry_sync "GATEWAY_HOST=0.0.0.0:5555"
+  assert_not_zero "$BUILD_RC" "non-loopback gateway listener is rejected"
+  assert_contains "GATEWAY_HOST must use 127.0.0.1" "$E2E_TMP/$SCEN.out" \
+    "listener validation explains the isolation boundary"
+  assert_call_not_contains caddy "run " "invalid listener cannot start Caddy"
+}
+
+scenario_build_gateway_required() {
+  local var
+  for var in GATEWAY_HOST GATEWAY_USER GATEWAY_PASS; do
+    new_scenario_env "build-gateway-required-$var"
+    copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
+    install_doubles
+    run_build "$var="
+    assert_not_zero "$BUILD_RC" "missing $var fails build-only mode"
+    assert_contains "$var env required" "$E2E_TMP/$SCEN.out" "explicit $var error"
+    assert_call_not_contains podman "login " "no login without $var"
+    assert_call_not_contains caddy "run " "missing $var never starts an internal gateway"
+  done
 }
 
 scenario_caddy_start_failure() {
   new_scenario_env caddy-start-failure
-  copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
   install_doubles
   echo 1 > "$STATE/rc-caddy"
-  run_build \
-    "DRYCC_REGISTRY_LOCATION=on-cluster" \
-    "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555" \
-    "DRYCC_REGISTRY_HOST=registry.internal:5000" \
-    "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
-  assert_not_zero "$BUILD_RC" "caddy failure fails the build"
-  assert_contains "did not come up" "$E2E_TMP/$SCEN.out" "failure message"
-  assert_call_not_contains podman "login " "no login when caddy failed"
+  run_registry_sync
+  assert_eq 1 "$BUILD_RC" "foreground gateway propagates Caddy startup failure"
+  assert_call_contains caddy "run --config" "Caddy startup was attempted"
+  assert_call_not_contains podman "login " "gateway role never invokes a build client"
 }
 
 scenario_debug_log_level() {
-  # DRYCC_DEBUG=1 keeps caddy output visible; quiet mode redirects it to
-  # /dev/null (the redirect is applied by the build script itself, NOT
-  # passed to caddy as literal argv — that was a bug, now guarded here).
+  # LOG_LEVEL=debug keeps the foreground Caddy output visible; quiet mode
+  # discards it without passing redirection tokens as Caddy arguments.
   local round mode
   for round in 1 2 3; do
     for mode in debug quiet; do
       new_scenario_env "debug-log-level-$mode-$round"
-      copy_fixture "$SCRIPT_DIR/fixtures/apps/container-default"
       install_doubles
-      local overrides=(
-        "DRYCC_REGISTRY_LOCATION=on-cluster"
-        "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555"
-        "DRYCC_REGISTRY_HOST=registry.internal:5000"
-        "IMAGE_NAME=127.0.0.1:5555/drycc/testapp:git-abc123"
-      )
+      echo 1 > "$STATE/rc-caddy"
+      local overrides=()
       if [ "$mode" = "debug" ]; then
-        overrides+=("DRYCC_DEBUG=1")
+        overrides+=("LOG_LEVEL=debug")
       fi
-      run_build "${overrides[@]}"
-      assert_eq 0 "$BUILD_RC" "build exit code ($mode round $round)"
-      # the marker appears once the double has printed its line (its stdout
-      # may be redirected, the marker file still lands)
-      if ! wait_for 5 test -f "$STATE/caddy-printed"; then
-        fail "caddy double never reported printing ($mode round $round)"
-      fi
+      run_registry_sync "${overrides[@]}"
+      assert_eq 1 "$BUILD_RC" "gateway exit code ($mode round $round)"
       if [ "$mode" = "debug" ]; then
         assert_contains "caddy double listening" "$E2E_TMP/$SCEN.out" \
           "caddy output visible in debug mode (round $round)"

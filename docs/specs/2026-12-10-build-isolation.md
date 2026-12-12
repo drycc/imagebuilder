@@ -1,15 +1,19 @@
 # Imagebuilder Build Isolation and Credential Devaluation
 
-Status: partially implemented. The authenticating gateway (Section 7) is
-implemented in `rootfs/imagebuilder/registry` for both on-cluster and
-off-cluster registries, trust selection (Section 5) and the env -i whitelist
-(Section 8) are implemented in `rootfs/imagebuilder/build`. Covered by the
-functional suite (`registry-oncluster-proxy`, `registry-gateway-bearer`,
-`buildpack-custom-builder`) and the e2e suite (`container-build-bearer`).
-Nested build containers additionally run under gVisor (runsc) — see Section
-12 item 5.
-Pending: the Dockerfile `/opt/drycc` hardening (Section 9) and the Job
-`seccompProfile` (Section 12).
+Status: the imagebuilder image now provides three entrypoint roles:
+`fetch-source`, a foreground `registry` gateway, and build-only `build`.
+Source owns storage credentials and prepares `/workspace`; the gateway owns
+real registry credentials and restricts both reads and writes to the current
+app repository; build receives only the prepared workspace and per-Job
+`GATEWAY_*` values. On-cluster registry access is certificate-verified HTTPS
+at `https://drycc-registry:5000` with `/etc/imagebuilder/tls/ca.crt`, with no
+HTTP fallback. Off-cluster Basic/Bearer and scheme detection remain supported.
+Trust selection (Section 5), the env -i whitelist (Section 8), and nested
+gVisor execution (Section 12 item 5) are preserved. `prebuild` retains its
+chown/gosu behavior but no longer makes the root mount rshared; the outer
+build container remains privileged.
+Pending outside this role split: Dockerfile `/opt/drycc` hardening
+(Section 9), builder Job rendering, and the Job `seccompProfile` (Section 12).
 
 ## 1. Goal
 
@@ -51,28 +55,29 @@ already read Kubernetes objects (a separate threat model).
 ## 3. Trust Boundaries
 
 ```
-builder Job env (platform secrets)
-  │
-  ├─ real registry credential ──► pack keychain (~/.docker/config.json)
-  │                                 │
-  │                                 ├─ trusted builder: creator container
-  │                                 │     (platform / pack-known builder)
-  │                                 │
-  │                                 └─ untrusted builder: drycc lifecycle
-  │                                       container ONLY (analyze/restore/export)
-  │
-  └─ storage credential ────────► get_object ONLY (erased after use)
+source init container (one imagebuilder image)
+  └─ storage credential ──► fetch-source/get_object ONLY
+                              ├─ private archive + rclone config removed
+                              └─ extracted source ──► shared /workspace
 
-imagebuilder Pod (uid 1001, rootless podman)
-  │
-  ├─ pack process: env -i whitelist (no secrets in its environment)
-  │
+foreground gateway native sidecar (same image, PID 1 Caddy)
+  ├─ real registry credential ──► Caddy private environment ONLY
+  ├─ public CA ONLY ──► verified built-in registry HTTPS upstream
+  └─ loopback listener ──► current-repository read/write policy
+
+build-only main container (same image, uid 1001, privileged outer container)
+  ├─ prepared /workspace + random per-Job GATEWAY_* credential ONLY
+  ├─ pack/podman keychain contains no real registry credential
+  ├─ pack process: env -i whitelist
   └─ nested phase containers (untrusted code)
-        ├─ trusted creator: real credential present but unreadable from
-        │   buildpack/app code (root process env + lifecycle env filter)
-        ├─ untrusted detect/build: NO credential at all
+        ├─ trusted creator / untrusted lifecycle selection preserved
+        ├─ registry access limited to the current app repository
         └─ network: pod egress only (NetworkPolicy)
 ```
+
+The roles do not share HOME, `/tmp`, rclone configuration, Caddy
+configuration, or credential volumes. Only source and build share the
+workspace; the gateway never mounts it.
 
 The trust anchors are: the platform builder, pack's built-in known-trusted
 builder list, and the platform-supplied lifecycle image used for untrusted
@@ -80,19 +85,18 @@ builders.
 
 ## 4. Design Principles
 
-1. **Untrusted code never holds a usable credential.** Trusted builders keep
-   credentials behind lifecycle env filtering and uid separation; custom
-   builders are forced onto the untrusted flow where credentials only exist in
-   the platform lifecycle container.
+1. **Untrusted code never holds a long-lived credential.** Every build flow
+   receives only the random per-Job gateway credential; the real registry and
+   storage values remain in their respective sidecar/init roles.
 2. **Use pack's native trust model instead of inventing one.** The platform
    builder is trusted explicitly, pack's built-in known-trusted builders are
    trusted automatically, and everything else is untrusted by default.
 3. **Whitelist process environments.** Every external command that runs with
    untrusted input gets a scrubbed environment, so future secret injections are
    denied by default.
-4. **Optional proxy devaluation.** A local authenticating proxy with a random
-   per-build credential can additionally remove the real credential from every
-   build container, as defense in depth (Section 7).
+4. **Mandatory gateway devaluation.** A foreground loopback gateway with a
+   random per-Job credential removes long-lived registry credentials from the
+   build role and enforces repository-scoped reads and writes (Section 7).
 
 ## 5. Builder, Lifecycle and Trust Selection
 
@@ -151,52 +155,75 @@ which is why the descriptor never selects them independently.
 ## 6. Credential Handling
 
 Every build — trusted or untrusted builder, on-cluster or off-cluster registry —
-routes registry access through a local authenticating gateway
-(`/imagebuilder/registry`). The gateway process holds the real registry
-credential; pack/podman authenticate with a random per-build credential, so a
-stolen build credential is worthless, and `CNB_REGISTRY_AUTH` / the keychain
-file contain only that random value. The real credential never enters pack or
-any build container.
+routes registry access through the external authenticating gateway. The gateway
+holds the real registry credential; pack/podman authenticate with the random
+per-Job credential, so `CNB_REGISTRY_AUTH` and the keychain contain no
+long-lived value.
+
+The builder Job uses these exact role commands (after `init-stack`):
+
+| Role | Command | Required env and mounts |
+|---|---|---|
+| source init | `/imagebuilder/prebuild /imagebuilder/fetch-source` | `TAR_PATH`, `DRYCC_STORAGE_*`; writable `/workspace`; no registry env |
+| gateway sidecar | `/imagebuilder/prebuild /imagebuilder/registry` | `GATEWAY_HOST` (`127.0.0.1:<port>`), `GATEWAY_USER`, `GATEWAY_PASS`, `IMAGE_NAME`, `DRYCC_REGISTRY_LOCATION`, real `DRYCC_REGISTRY_*`; on-cluster mounts only `/etc/imagebuilder/tls/ca.crt`; no workspace |
+| build main | `/imagebuilder/prebuild /imagebuilder/build` | prepared `/workspace`, the same three `GATEWAY_*` values, `IMAGE_NAME`, stack and public build config; no storage or real registry secrets |
+
+Build needs only `buildpacks`, `lifecycle`, and `registries.conf` from the
+existing config. It must not mount the real `auths.json`; `podman-setup` treats
+that file as optional and `podman login` creates the gateway-only keychain. A
+sanitized `{"auths":{}}` file is also valid for harnesses that require a file.
+Gateway mounts the public CA, never the CA or serving private keys.
+
+`fetch-source` passes a private temporary destination to `get_object`, extracts
+into `/workspace`, and removes the archive and rclone configuration on every
+exit. Build rejects `TAR_PATH` rather than downloading source. It neither
+starts nor stops Caddy. The gateway emits no shell assignments: it `exec`s
+Caddy in the foreground so Caddy remains PID 1 and its exit controls the
+sidecar lifecycle.
 
 The gateway detects the upstream's authentication scheme from its `/v2/`
 challenge and adapts:
 
-- **Basic** (the in-cluster registry): every gateway request requires the
-  random credential; the real Basic credential is injected upstream.
+- **Basic** (the in-cluster registry): gateway requests use the random
+  credential; the real Basic credential is injected upstream.
 - **Bearer** (external registries): the challenge realm is rewritten to the
   gateway; the token endpoint is proxied with the real Basic credential and the
-  token scope is forced to the current app's repository, so a stolen token is
-  powerless outside that repository even against the upstream directly.
+  token scope is forced to the current app's repository.
 
 The gateway is hardened so a build container on the shared network namespace
-cannot abuse it: the caddy admin API is disabled (`admin off`), the gateway
-process runs with a minimal environment (only the `GATEWAY_*` placeholders, not
-the job secrets), and the readiness probe requires a real HTTP answer.
+cannot abuse it: the Caddy admin API is disabled (`admin off`), persistent
+config is disabled, only a loopback `GATEWAY_HOST` is accepted, and Caddy runs
+with a minimal placeholder environment rather than the Job secrets.
 
 ## 7. Proxy Devaluation (implemented for both registry modes)
 
-A local authenticating proxy holds the real registry credential while
-pack/podman use a per-build random credential. This upgrades Section 6's
-software-correctness boundary into physical removal of the real credential from
-every build container.
+A foreground authenticating proxy holds the real registry credential while
+pack/podman use a per-Job random credential. This physically removes the real
+credential from the build role.
 
-- proxy listens on `127.0.0.1:5555` (or the injected on-cluster proxy port),
-  injects the real `Authorization` header upstream, and scopes writes to
-  `/v2/<current-app-repo>/`.
+- The proxy listens only on the builder-supplied loopback `GATEWAY_HOST`,
+  injects the real Basic `Authorization` header where applicable, and scopes
+  **both reads and writes** to `/v2/<current-app-repo>/`.
+- Read methods (`GET HEAD OPTIONS`) are allowed only for that repository and
+  the `/v2/` authentication ping. All other reads, `_catalog`, cross-repository
+  paths, encoded traversal, dot-dot, and non-current-repository writes are
+  denied with 403.
 - pack/podman log in with the random credential, so `CNB_REGISTRY_AUTH` and
-  `~/.docker/config.json` hold only a worthless value.
-- a stolen build credential then permits pushing to the current app's repo
-  only, during this Job's lifetime.
+  `~/.docker/config.json` hold no long-lived value. Current-repository
+  version/latest/cache tags and previous-image pulls use the same allowed
+  paths.
 
-Implemented with caddy v2, configuration only: `basic_auth` (bcrypt hash from
-`caddy hash-password`, passed via the `{env.GATEWAY_HASH}` placeholder) +
-`reverse_proxy` `header_up`/`header_down` + path/method matchers, started via
-`caddy run --config <file> --adapter caddyfile`.
+Implemented with Caddy v2 configuration: `basic_auth` (bcrypt hash from
+`caddy hash-password`, passed via `{env.GATEWAY_HASH}`), `reverse_proxy`,
+path/method matchers and ordered `handle` routes. The role executes
+`caddy run --config <file> --adapter caddyfile` directly in the foreground.
 
-The upstream scheme (HTTPS first, then HTTP) is probed, not inferred from the
-auth mode; only a clean registry answer (200/401) selects a scheme and anything
-else fails closed, so the real credential is never silently downgraded to
-plaintext HTTP.
+On-cluster upstream is exactly `https://drycc-registry:5000`. Both the startup
+probe and Caddy verify `/etc/imagebuilder/tls/ca.crt`; Caddy uses
+`tls_trust_pool file` for that public CA. Missing/untrusted certificates fail
+closed and no plaintext HTTP request is attempted. Off-cluster behavior is
+unchanged: HTTPS is tried before HTTP, only a clean 200/401 selects a scheme,
+and Basic/Bearer adaptation follows the challenge rather than the scheme.
 
 ## 8. Process Environment Whitelist (`env -i`) — required
 
@@ -231,8 +258,9 @@ One-line hygiene measures; not load-bearing for the threat model:
 
 - `unset DRYCC_REGISTRY_USERNAME DRYCC_REGISTRY_PASSWORD` after the keychain
   file is written.
-- `unset DRYCC_STORAGE_ACCESSKEY DRYCC_STORAGE_SECRETKEY` and remove
-  `~/.config/rclone/rclone.conf` after `get_object` completes.
+- Source credentials exist only in the short-lived source role. `get_object`
+  removes `~/.config/rclone/rclone.conf` via an EXIT trap, and `fetch-source`
+  removes its private archive via another EXIT trap; neither path is shared.
 - Drop the blanket `chown -R ${DRYCC_UID} /opt/drycc` in `rootfs/Dockerfile` so
   the toolchain (podman/pack/jq/yq binaries) stays root-owned; only runtime
   state directories need to be writable by uid 1001. (Verify nothing writes to
@@ -285,9 +313,9 @@ Mitigations already present or to add:
    `unshare(CLONE_NEWUSER)`, cutting the userns-abuse chain used by
    `CVE-2022-0185`-class exploits.
 3. **kata** (where the Job runs under it) adds an independent VM boundary for
-   the Pod→node step. Whether the imagebuilder Job itself runs under kata
-   (given the `mount --make-rshared /` privilege requirement) must be verified
-   and recorded as an explicit assumption.
+   the Pod→node step. `prebuild` no longer requires rshared root propagation,
+   but the build role remains privileged and kata compatibility still must be
+   verified rather than assumed.
 4. **NetworkPolicy** already denies private ranges, so a successful escape
    still cannot reach cluster-internal services. The IPv4 public-egress rule
    also excludes link-local (169.254.0.0/16), so build code cannot reach the
@@ -303,9 +331,8 @@ Mitigations already present or to add:
    is an in-memory tmpfs that does not persist across RUN steps.
 
 The socket in the main container is only reachable after a successful escape;
-even then, the credential file it can read is scoped by the trust flow
-(Section 6), and is worthless if the optional proxy devaluation (Section 7) is
-enabled.
+even then, its credential file contains only the per-Job gateway value, whose
+read/write authority is limited to the current app repository (Section 7).
 
 ## 13. Implementation Plan
 
@@ -326,12 +353,13 @@ Phase 2 — job hardening (builder):
 5. Add `seccompProfile: RuntimeDefault` to the Job template.
 6. (Optional, separate concern) move Job secrets to `secretKeyRef`.
 
-Phase 3 — proxy devaluation (imagebuilder, on-cluster done):
+Phase 3 — role-scoped credential devaluation (imagebuilder roles done):
 
-7. Add the caddy authenticating gateway with per-build random credentials and
-   repo-scoped writes (Section 7). Done for on-cluster; the
-   `registry-oncluster-proxy` scenario asserts the generated gateway config and
-   the random-credential login.
+7. Split source, foreground gateway and build-only entrypoints; use per-Job
+   random credentials and repo-scoped reads/writes (Section 7). Covered by
+   `fetch-source-extract-cleanup`, `registry-oncluster-tls`,
+   `registry-oncluster-no-http-fallback`, `registry-foreground-pid1`, and
+   `build-only-external-gateway`.
 
 Phase 4 — tests and docs:
 
@@ -342,6 +370,14 @@ Each phase ships independently and is testable on its own.
 
 ## 14. Verification Checklist
 
+- [x] `prebuild` never invokes `mount --make-rshared /`; chown/gosu and the
+      privileged outer build behavior remain unchanged.
+- [x] `fetch-source` downloads/extracts/cleans through a private destination;
+      build-only mode rejects `TAR_PATH` and never starts Caddy.
+- [x] The foreground gateway accepts only loopback `GATEWAY_HOST`, remains PID
+      1, and denies cross-repository reads/writes, `_catalog`, and traversal.
+- [x] On-cluster HTTPS uses `drycc-registry:5000` and the mounted CA with no
+      HTTP fallback; off-cluster Basic/Bearer behavior remains supported.
 - [ ] No `project.toml` builder → platform builder used with `--trust-builder`.
 - [ ] `project.toml` with a custom builder → untrusted flow with the drycc
       lifecycle image; privileged phases run the drycc lifecycle.
@@ -371,10 +407,7 @@ Each phase ships independently and is testable on its own.
   limits and `activeDeadlineSeconds`.
 - A kernel/hypervisor zero-day chain remains theoretically possible; the
   layered defenses in Section 12 are the mitigation, not a guarantee.
-- **Read isolation is not enforced by the gateway.** Write requests are scoped
-  to the current app's repository, but read requests (manifest/blob GET, and
-  `_catalog`) are forwarded with the real credential, so a build that holds the
-  random per-build credential can read other tenants' images. This matches the
-  on-cluster registry's existing anonymous-pull model; if cross-tenant image
-  confidentiality becomes a requirement, restrict reads to the current
-  repository (and block `_catalog`) or scope the upstream credential.
+- The per-Job gateway credential still grants read/write access to the current
+  app repository until the Job terminates. It cannot read `_catalog`, traverse
+  paths, or access another repository; the gateway and Job lifetimes bound its
+  usefulness.

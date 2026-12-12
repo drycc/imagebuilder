@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # L2 real-run integration suite for the imagebuilder production image.
 #
-# Runs the real entrypoint chain (init-stack -> prebuild -> build) with
-# `podman run --privileged` against a real local registry:2, real inner
-# podman builds, a real caddy proxy (on-cluster scenarios) and a real
-# rclone-served S3 fixture (tar scenario). Requires a ROOTFUL podman agent;
+# Runs the real source/gateway/build roles as separate containers from one
+# production image, against real local HTTP/HTTPS registries, real inner podman
+# builds, Caddy, and an rclone-served S3 fixture. The build container remains
+# privileged; source and gateway do not mount each other's credential paths.
+# Requires a ROOTFUL podman agent for the complete suite;
 # rootless outer containers cannot provide the subuid mapping the inner
 # builds need. The design lives in
 # docs/specs/2026-12-07-imagebuilder-test-suite-design.md.
@@ -39,6 +40,7 @@ export DEV_REGISTRY CODENAME VERSION
 CORE_SCENARIOS=(
   container-build-offcluster
   container-build-oncluster
+  gateway-oncluster-wrong-ca
   container-build-bearer
   container-multiptype
   tar-fetch-build
@@ -81,8 +83,20 @@ EOF
 scenario_container_build_oncluster() {
   new_e2e_scenario container-build-oncluster
   prepare_etc
+  mkdir -p "$E2E_ETC/tls"
+  cp "$ONCLUSTER_CA" "$E2E_ETC/tls/ca.crt"
+  # The isolated sidecar namespace reaches the host's plain-HTTP base registry
+  # through Podman's host alias; only the output upstream is HTTPS on-cluster.
+  local base_registry="host.containers.internal:${REG_HOST##*:}"
+  cat >> "$E2E_ETC/registries.conf" <<EOF
+
+[[registry]]
+prefix = "${base_registry}"
+location = "${base_registry}"
+insecure = true
+EOF
   cat > "$E2E_WS/Dockerfile" <<EOF
-FROM ${REG_HOST}/library/busybox:latest
+FROM ${base_registry}/library/busybox:latest
 RUN touch /ok
 EOF
   local proxy_port
@@ -91,13 +105,44 @@ EOF
     "DRYCC_STACK=container" \
     "DRYCC_REGISTRY_LOCATION=on-cluster" \
     "DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:${proxy_port}" \
-    "DRYCC_REGISTRY_HOST=${REG_HOST}" \
+    "DRYCC_REGISTRY_HOST=drycc-registry:5000" \
     "DRYCC_REGISTRY_USERNAME=e2e-user" \
     "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
     "IMAGE_NAME=127.0.0.1:${proxy_port}/drycc/e2e-app:${VERSION}"
   assert_eq 0 "$E2E_RC" "imagebuilder exit code"
-  # the push went through the caddy gateway; the manifest is reachable directly
-  assert_manifest "$REG_HOST" drycc/e2e-app "$VERSION"
+  assert_manifest_oncluster drycc/e2e-app "$VERSION"
+}
+
+scenario_gateway_oncluster_wrong_ca() {
+  new_e2e_scenario gateway-oncluster-wrong-ca
+  prepare_etc
+  mkdir -p "$E2E_ETC/tls"
+  openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj "/CN=wrong-e2e-ca" -keyout "$E2E_TMP/wrong-ca.key" \
+    -out "$E2E_ETC/tls/ca.crt" > /dev/null 2>&1
+  local proxy_port
+  proxy_port=$(free_port)
+  E2E_RC=0
+  set +e
+  podman run --rm --network "$ONCLUSTER_NETWORK" \
+    -v "$E2E_ETC:/etc/imagebuilder:ro" \
+    -e DRYCC_REGISTRY_LOCATION=on-cluster \
+    -e DRYCC_REGISTRY_HOST=drycc-registry:5000 \
+    -e DRYCC_REGISTRY_USERNAME=e2e-user \
+    -e DRYCC_REGISTRY_PASSWORD=e2e-pass \
+    -e "GATEWAY_HOST=127.0.0.1:${proxy_port}" \
+    -e GATEWAY_USER=e2e-gateway \
+    -e GATEWAY_PASS=e2e-gateway-pass \
+    -e "IMAGE_NAME=127.0.0.1:${proxy_port}/drycc/e2e-app:${VERSION}" \
+    --entrypoint /bin/bash "$IMAGE" -c '
+      source /usr/bin/init-stack >/dev/null
+      exec /imagebuilder/prebuild /imagebuilder/registry
+    ' > "$E2E_OUT" 2>&1
+  E2E_RC=$?
+  set -e
+  assert_not_zero "$E2E_RC" "wrong CA prevents gateway startup"
+  assert_contains "certificate-verified upstream registry drycc-registry:5000 unreachable" \
+    "$E2E_OUT" "TLS authentication fails closed"
 }
 
 scenario_container_build_bearer() {
@@ -288,37 +333,49 @@ EOF
 scenario_gateway_path_scope() {
   new_e2e_scenario gateway-path-scope
   prepare_etc
-  # Run the gateway directly (no full build) and exercise its write scope with
-  # the per-build random credential. The current repo is forwarded (the bearer
-  # upstream then asks for a token, 401); every other write path must be
-  # rejected by the gateway itself (403), including encoded and dot-dot forms.
-  podman run --rm --privileged --network host \
-    -v "$E2E_ETC:/etc/imagebuilder:ro" \
-    -e DRYCC_REGISTRY_LOCATION=off-cluster \
-    -e "DRYCC_REGISTRY_HOST=${BEARER_REG_HOST}" \
-    -e DRYCC_REGISTRY_USERNAME=e2e-user \
-    -e DRYCC_REGISTRY_PASSWORD=e2e-pass \
-    -e "IMAGE_NAME=${BEARER_REG_HOST}/drycc/scopeapp:${VERSION}" \
-    -e LOG_LEVEL=error \
-    --entrypoint /bin/bash "$IMAGE" -c '
-      source /usr/bin/init-stack
-      gateway_env=$(/imagebuilder/registry); eval "$gateway_env"
-      auth="$GATEWAY_USER:$GATEWAY_PASS"
-      code_own=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
-        "http://127.0.0.1:5555/v2/drycc/scopeapp/blobs/uploads/")
-      code_other=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
-        "http://127.0.0.1:5555/v2/other/repo/blobs/uploads/")
-      code_encoded=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
-        "http://127.0.0.1:5555/v2/drycc%2Fscopeapp%2F..%2Fother/repo/blobs/uploads/")
-      code_dotdot=$(curl -s -o /dev/null -w "%{http_code}" -X POST -u "$auth" \
-        "http://127.0.0.1:5555/v2/drycc/scopeapp/../../other/repo/blobs/uploads/")
-      echo "own=$code_own other=$code_other encoded=$code_encoded dotdot=$code_dotdot"
-    ' > "$E2E_OUT" 2>&1
-  E2E_RC=$?
-  assert_eq 0 "$E2E_RC" "gateway harness exit code"
-  assert_contains "other=403" "$E2E_OUT" "write to another repo is rejected"
-  assert_contains "encoded=403" "$E2E_OUT" "URL-encoded path traversal is rejected"
-  assert_contains "dotdot=403" "$E2E_OUT" "dot-dot path traversal is rejected"
+  start_gateway \
+    "DRYCC_REGISTRY_LOCATION=off-cluster" \
+    "DRYCC_REGISTRY_HOST=${BEARER_REG_HOST}" \
+    "DRYCC_REGISTRY_USERNAME=e2e-user" \
+    "DRYCC_REGISTRY_PASSWORD=e2e-pass" \
+    "IMAGE_NAME=${BEARER_REG_HOST}/drycc/scopeapp:${VERSION}" \
+    "LOG_LEVEL=error"
+  local auth="$GATEWAY_USER:$GATEWAY_PASS" base="http://${GATEWAY_HOST}"
+  local ping own_read other_read catalog own_write other_write encoded_write dotdot_write encoded_read dotdot_read
+  ping=$(curl -s -o /dev/null -w '%{http_code}' -u "$auth" "$base/v2/")
+  own_read=$(curl -s -o /dev/null -w '%{http_code}' -u "$auth" \
+    "$base/v2/drycc/scopeapp/manifests/latest")
+  other_read=$(curl -s -o /dev/null -w '%{http_code}' -u "$auth" \
+    "$base/v2/other/repo/manifests/latest")
+  catalog=$(curl -s -o /dev/null -w '%{http_code}' -u "$auth" "$base/v2/_catalog")
+  own_write=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "$auth" \
+    "$base/v2/drycc/scopeapp/blobs/uploads/")
+  other_write=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "$auth" \
+    "$base/v2/other/repo/blobs/uploads/")
+  encoded_write=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' -X POST -u "$auth" \
+    "$base/v2/drycc%2Fscopeapp%2F..%2Fother/repo/blobs/uploads/")
+  dotdot_write=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' -X POST -u "$auth" \
+    "$base/v2/drycc/scopeapp/../../other/repo/blobs/uploads/")
+  encoded_read=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' -u "$auth" \
+    "$base/v2/drycc%2Fscopeapp%2F..%2Fother/repo/manifests/latest")
+  dotdot_read=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' -u "$auth" \
+    "$base/v2/drycc/scopeapp/../../other/repo/manifests/latest")
+  stop_gateway
+  {
+    echo "ping=$ping own_read=$own_read other_read=$other_read catalog=$catalog"
+    echo "own_write=$own_write other_write=$other_write encoded_write=$encoded_write dotdot_write=$dotdot_write"
+    echo "encoded_read=$encoded_read dotdot_read=$dotdot_read"
+  } > "$E2E_OUT"
+  assert_contains "ping=401" "$E2E_OUT" "API ping is forwarded for registry authentication"
+  assert_contains "own_read=401" "$E2E_OUT" "current-repository read reaches the Bearer upstream"
+  assert_contains "other_read=403" "$E2E_OUT" "cross-repository read is rejected"
+  assert_contains "catalog=403" "$E2E_OUT" "catalog read is rejected"
+  assert_contains "own_write=401" "$E2E_OUT" "current-repository write reaches the Bearer upstream"
+  assert_contains "other_write=403" "$E2E_OUT" "cross-repository write is rejected"
+  assert_contains "encoded_write=403" "$E2E_OUT" "encoded write traversal is rejected"
+  assert_contains "dotdot_write=403" "$E2E_OUT" "dot-dot write traversal is rejected"
+  assert_contains "encoded_read=403" "$E2E_OUT" "encoded read traversal is rejected"
+  assert_contains "dotdot_read=403" "$E2E_OUT" "dot-dot read traversal is rejected"
 }
 
 scenario_chart_config() {
@@ -499,6 +556,7 @@ scenario_runsc_container_sandbox() {
 FROM ${REG_HOST}/library/busybox:latest
 RUN cat /proc/version
 RUN echo cross-step-persistence > /probe.txt
+RUN dd if=/dev/zero of=/payload.bin bs=65536 count=1
 RUN cat /probe.txt
 EOF
   run_imagebuilder \
@@ -512,6 +570,7 @@ EOF
   assert_contains "gvisor" "$E2E_OUT" "RUN steps execute inside the gVisor sandbox"
   assert_contains "cross-step-persistence" "$E2E_OUT" "layer commits survive across RUN steps"
   assert_manifest "$REG_HOST" drycc/e2e-runsc "$VERSION"
+  assert_fresh_image_content "${REG_HOST}/drycc/e2e-runsc:${VERSION}"
 }
 
 scenario_runsc_buildpack_sandbox() {
@@ -545,8 +604,10 @@ scenario_runsc_buildpack_sandbox() {
 
 cleanup() {
   local status=$?
+  stop_gateway
   stop_s3_fixture
   stop_bearer_registry
+  stop_oncluster_registry
   stop_local_registry
   if [ "$status" -ne 0 ] || [ "${E2E_KEEP:-0}" = "1" ]; then
     if [ -d "$E2E_TMP" ]; then
@@ -706,11 +767,17 @@ main() {
   log "profile=$PROFILE scenarios: ${scenarios[*]}"
   check_rootful
   build_image
-  # probe: a privileged container of the built image must be able to mount
-  podman run --rm --privileged --entrypoint mount "$IMAGE" --make-rshared / \
-    || fail "privileged containers cannot mount on this agent (rootful? cgroup v2?)"
+  # The production image no longer changes root mount propagation. A simple
+  # privileged container probe retains the rootful runner capability check.
+  podman run --rm --privileged --entrypoint /bin/true "$IMAGE" \
+    || fail "privileged containers cannot run on this agent (rootful? cgroup v2?)"
   log "rootful capability check passed"
   start_local_registry
+  case " ${scenarios[*]} " in
+    *" container-build-oncluster "* | *" gateway-oncluster-wrong-ca "*)
+      start_oncluster_registry
+      ;;
+  esac
   case " ${scenarios[*]} " in
     *" container-build-bearer "* | *" gateway-path-scope "*)
       start_bearer_registry

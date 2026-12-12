@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 
-mkdir -p ~/.config/rclone
-touch ~/.config/rclone/rclone.conf
+config_file="${HOME}/.config/rclone/rclone.conf"
+cleanup() {
+  rm -f "${config_file}"
+}
+trap cleanup EXIT
+
+mkdir -p "${HOME}/.config/rclone"
+touch "${config_file}"
 rclone config create storage s3 \
   provider=Other \
   access_key_id="${DRYCC_STORAGE_ACCESSKEY}" \
@@ -9,7 +15,7 @@ rclone config create storage s3 \
   endpoint="${DRYCC_STORAGE_ENDPOINT}" \
   force_path_style="${DRYCC_STORAGE_PATH_STYLE:-true}" --no-output
 
-GET_PATH=/tmp/app.tgz
+GET_PATH=${1:-/tmp/app.tgz}
 
 if ! rclone lsd storage: > /dev/null 2>&1; then
   sleep 9s
