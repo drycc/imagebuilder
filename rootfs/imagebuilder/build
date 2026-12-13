@@ -10,6 +10,14 @@ fi
 
 alias podman='podman --log-level ${log_level} --cgroup-manager=cgroupfs --events-backend=file'
 
+: "${GATEWAY_HOST:?GATEWAY_HOST env required}"
+: "${GATEWAY_USER:?GATEWAY_USER env required}"
+: "${GATEWAY_PASS:?GATEWAY_PASS env required}"
+if [[ -n "${TAR_PATH:-}" ]]; then
+    echo "TAR_PATH is only valid for fetch-source" >&2
+    exit 1
+fi
+
 # Runs a command with a scrubbed environment: only what the build genuinely
 # needs survives. pack resolves credential-less env-file entries from its own
 # environment, and podman does the same for bare --build-arg names, so a
@@ -32,8 +40,8 @@ function clean_before_exit {
     # delay before exiting, so stdout/stderr flushes through the logging system
     # pkill returns 1 when no process matched; under `set -e` that would
     # overwrite a successful build's exit code (observed on CI: builds and
-    # pushes completed, Job still reported failure)
-    pkill -15 caddy || true
+    # pushes completed, Job still reported failure). The external gateway has
+    # its own container lifecycle and must never be signalled from this role.
     pkill -15 podman || true
     sleep 3
 }
@@ -111,10 +119,6 @@ env -i HOME="${HOME}" PATH="${PATH}" DOUBLES_STATE="${DOUBLES_STATE:-}" \
     podman system service --time 0 &
 
 waiting_process podman
-if [[ -n "${TAR_PATH}" ]]; then
-    get_object
-    tar -xzf /tmp/app.tgz -C /workspace/ && unset TAR_PATH
-fi
 
 # The platform builder is the default. A project descriptor may name its own
 # builder; the user's choice wins (the build script always passes --builder so
@@ -135,13 +139,12 @@ if [[ ! "${pack_builder}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
     exit 1
 fi
 
-# Registry access goes through a local authenticating gateway (see
-# /imagebuilder/registry). The gateway holds the real registry credential;
-# pack/podman authenticate with a random per-build credential, so a compromised
-# build only ever reaches a worthless value.
-export LOG_LEVEL="${log_level}"
-gateway_env=$(/imagebuilder/registry)
-eval "${gateway_env}"
+# Registry access goes through the external, repository-scoped gateway. Only
+# its per-Job credential is present here; the real registry and storage secrets
+# belong to their respective source/gateway roles.
+IMAGE_TAG="${IMAGE_NAME##*:}"
+REPO_PREFIX="${IMAGE_NAME%:"${IMAGE_TAG}"}"
+REPO_PREFIX="${REPO_PREFIX#*/}"
 
 podman login \
     --username "${GATEWAY_USER}" \

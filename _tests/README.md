@@ -4,9 +4,10 @@ Two layers, following the drycc/controller `_tests` conventions:
 
 - **L1 functional suite** (`functional-test.sh`): runs INSIDE the test image
   (`rootfs/Dockerfile.test`, built by `make podman-build-test`) and invokes
-  the real `prebuild`/`build`/`get_object` scripts with PATH doubles standing
-  in for every external command (podman, pack, caddy, rclone, ps, pkill,
-  sleep). jq, yq, gosu, mount and tar are the real binaries.
+  the real `prebuild`/`fetch-source`/`build`/`get_object`/`registry` scripts
+  with PATH doubles standing in for external commands (podman, pack, caddy,
+  rclone, ps, pkill, sleep, and the forbidden rshared mount). jq, yq, gosu and
+  tar are the real binaries.
 - **L2 real-run integration suite** (`imagebuilder-e2e.sh`): runs the
   production image via `podman run --privileged` against a real `registry:2`,
   real inner podman builds, real caddy proxy and a real S3 fixture. See the
@@ -18,7 +19,7 @@ The design lives in `docs/specs/2026-12-07-imagebuilder-test-suite-design.md`.
 
 ```bash
 make test-functional          # build the test image and run all scenarios
-SKIP_PREBUILD=1 make test-functional   # force the degraded (no-mount) path
+SKIP_PREBUILD=1 make test-functional   # invoke build directly in harness scenarios
 
 # inside the container the orchestrator also supports:
 bash _tests/functional-test.sh --list
@@ -30,22 +31,20 @@ bash _tests/functional-test.sh --self-check
 (must pass), then flips one expectation via `SELF_CHECK_BREAK` (the suite
 must go red). CI does not run it; it is a harness maintenance tool.
 
-On unprivileged runners the three privilege-dependent prebuild scenarios
-(`prebuild-drops-privileges`, `prebuild-image-default`, and
-`prebuild-mount-rshared`) report **SKIP** (not FAIL):
-`mount --make-rshared /` cannot succeed there, and a missing capability must
-not redden the PR gate. On this suite's reference runner the mount works and
-all three scenarios run for real.
+`prebuild` no longer changes root mount propagation, so its scenarios need
+chown/gosu but no mount capability. `prebuild-no-rshared` installs a fatal
+mount double and proves the real entrypoint succeeds without invoking it.
 
-## L1 scenarios (34)
+## L1 scenarios (39)
 
 | Group | Scenario | Asserts |
 |---|---|---|
 | prebuild | `prebuild-drops-privileges` | prebuild drops to uid/gid 1001 via gosu |
 | prebuild | `prebuild-image-default` | image-provided `DRYCC_UID`/`DRYCC_GID` defaults drop to uid/gid 1001 without harness env |
-| prebuild | `prebuild-mount-rshared` | `mount --make-rshared /` succeeds |
-| prebuild | `prebuild-requires-drycc-uid` | missing `DRYCC_UID`/`DRYCC_GID` → loud fail-fast (env guards run before the mount, so no privilege needed) |
+| prebuild | `prebuild-no-rshared` | fatal mount double is never invoked; chown/gosu still succeeds |
+| prebuild | `prebuild-requires-drycc-uid` | missing `DRYCC_UID`/`DRYCC_GID` → loud fail-fast |
 | container | `build-container-default` | call order version→service→login→build→push; argv of each; reexec retry visible |
+| container | `build-only-external-gateway` | builder-provided endpoint/credential is consumed; no long-lived secret or Caddy |
 | container | `build-container-oci-isolation` | `podman build` carries `--isolation=oci` so RUN steps go through the gVisor runtime |
 | container | `build-container-failure` | build rc≠0 propagates; no push |
 | container | `build-container-skip-existing` | `images -q` non-empty → no build |
@@ -53,17 +52,22 @@ all three scenarios run for real.
 | config | `registries-config` | registries.conf/auths.json land in `$HOME/.config/containers` and `$HOME/.docker/config.json` |
 | config | `podman-runtime-config` | stack containers.conf's runtime rewritten to runsc-wrapper; conmon_path etc. preserved |
 | config | `podman-runtime-config-indented` | leading-whitespace runtime key still rewritten; fails closed instead of falling back to crun |
-| trap | `exit-trap-cleanup` | pkills caddy+podman on success AND failure exits |
+| trap | `exit-trap-cleanup` | podman is stopped on success/failure; external Caddy is never signalled |
 | build-arg | `build-container-buildarg` | `.build-arg` lines become `--build-arg k=v` in file order |
 | ptype | `build-container-multiptype` | `.drycc` web+worker → two tagged builds, ptype arg files |
 | ptype | `build-container-dockerfile-key` | yaml `build.docker` selects `-f` |
-| storage | `get-object-success` | rclone config from `DRYCC_STORAGE_*`; copyto bucket/TAR_PATH |
+| storage | `get-object-success` | caller-selected destination is honored; rclone config is removed |
 | storage | `get-object-waits-for-storage` | `lsd` failure → waiting message + `sleep 9s` + copyto still runs |
-| storage | `tar-fetch-extract` | TAR_PATH → fetch + real tar extraction into /workspace; no TAR_PATH → no fetch |
-| registry | `registry-oncluster-proxy` | caddy `reverse-proxy --from :P --to HOST`; login/push through proxy |
-| registry | `registry-proxy-required` | missing `DRYCC_REGISTRY_PROXY_HOST` → immediate error, no login |
-| registry | `caddy-start-failure` | caddy down → "Process caddy failed", no login |
-| logging | `debug-log-level` | DRYCC_DEBUG keeps caddy output visible; quiet mode suppresses it (redirect applied by the script, never leaked into caddy argv); 3 rounds for stability |
+| source | `fetch-source-extract-cleanup` | source role fetches/extracts into workspace and removes archive/config |
+| source | `build-only-rejects-source-input` | `TAR_PATH` fails explicitly without rclone, Caddy or build |
+| registry | `registry-oncluster-tls` | exact HTTPS upstream, public CA trust, loopback admin-off and read/write scope |
+| registry | `registry-oncluster-no-http-fallback` | failed verified HTTPS never probes HTTP or starts Caddy |
+| registry | `registry-gateway-bearer` | Bearer challenge/token rewrite and current-repository token scope preserved |
+| registry | `registry-foreground-pid1` | registry and Caddy PIDs match; no shell assignments are emitted |
+| registry | `registry-loopback-required` | non-loopback listener is rejected before Caddy starts |
+| registry | `build-gateway-required` | each missing `GATEWAY_*` value fails build-only mode |
+| registry | `caddy-start-failure` | foreground gateway propagates Caddy startup failure |
+| logging | `debug-log-level` | LOG_LEVEL=debug keeps Caddy output visible; quiet mode suppresses it |
 | buildpack | `pack-builder-config` | platform builder uses trusted creator without `--lifecycle-image`; workspace `.pack-builder` is ignored and never read |
 | buildpack | `buildpack-command` | full pack argv incl. trusted creator, `--publish`, `:cache`, `:latest`, `DRYCC_APP`, `DOCKER_HOST`, env-file content, `PACK_VOLUME_KEY` |
 | buildpack | `buildpack-project-buildpacks-rejected` | non-empty `build.buildpacks` in project.toml fails before pack; empty list is allowed |
@@ -74,7 +78,7 @@ all three scenarios run for real.
 ## Doubles protocol (contract for new scenarios)
 
 `install_doubles` writes executables into `$DOUBLES` (prepended to PATH by
-`run_build`/`run_get_object`). Doubles locate their state via
+`run_build`/`run_get_object`/`run_fetch_source`/`run_registry`). Doubles locate their state via
 `$DOUBLES_STATE` (equals `$STATE`):
 
 - `$STATE/calls-<cmd>.log` — one space-joined argv line per invocation.
@@ -96,8 +100,8 @@ all three scenarios run for real.
 
 The `sleep` double sleeps 0.2 s regardless of its argument (kills the
 waiting_process delays); the `pkill` double mirrors real pkill (exit 0 on match, 1 on no match — this is what exposed the build script EXIT-trap bug). The caddy double
-prints `caddy double listening`, writes `proc-caddy` + `caddy-printed`
-markers, then sleeps 30 s.
+prints `caddy double listening`, records its PID and generated config, writes
+`proc-caddy` + `caddy-printed` markers, then sleeps 30 s.
 
 ## Known limitations
 
@@ -118,8 +122,8 @@ path.
 ## L2 usage
 
 ```bash
-make test-e2e            # core profile (6 scenarios) — the PR gate
-make test-e2e-extended   # core + buildpack scenarios
+make test-e2e            # core profile (11 scenarios) — the PR gate
+make test-e2e-extended   # core + buildpack/gVisor scenarios (15 total)
 
 bash _tests/imagebuilder-e2e.sh --list
 E2E_ONLY=container-build-offcluster bash _tests/imagebuilder-e2e.sh
@@ -134,16 +138,23 @@ skip: a green run must mean the real builds happened.
 
 ### L2 scenarios
 
-Core: `container-build-offcluster`, `container-build-oncluster` (real caddy
-proxy), `container-build-bearer` (real token-authenticated registry:2 + the
+Every real build uses separate source (when needed), foreground gateway, and
+build-only containers from the same image. Storage env goes only to source;
+real registry env and public CA go only to the gateway; build receives a
+prepared workspace, random `GATEWAY_*` values, and sanitized auth config.
+
+Core: `container-build-offcluster`, `container-build-oncluster` (real Caddy and
+CA-verified Basic HTTPS on `drycc-registry:5000`),
+`gateway-oncluster-wrong-ca` (untrusted CA fails closed),
+`container-build-bearer` (real token-authenticated registry:2 + the
 self-contained RS256 token server), `container-multiptype`, `tar-fetch-build`
-(real rclone S3 fetch → real build), `container-build-failure` (broken
-Dockerfile → no manifest), `container-build-admin-api-blocked` (a malicious
-RUN cannot reach Caddy's admin API and read the gateway credential),
-`container-build-env-scrub` (bare `.build-arg` names resolve to empty, so
-secrets in the job environment are never handed to the build),
-`gateway-path-scope` (writes to another repo, URL-encoded traversal and
-dot-dot paths are all rejected by the gateway), `chart-config` (`helm template`-rendered ConfigMap consumed by a real run).
+(real source S3 fetch → prepared workspace → real build),
+`container-build-failure` (broken Dockerfile → no manifest),
+`container-build-admin-api-blocked` (a malicious RUN cannot reach Caddy's
+admin API), `container-build-env-scrub` (bare `.build-arg` names resolve to
+empty), `gateway-path-scope` (cross-repository reads/writes, `_catalog`,
+URL-encoded traversal and dot-dot paths are rejected), and `chart-config`
+(`helm template`-rendered public config consumed by a real run).
 
 Extended: `buildpack-build`, `buildpack-clear-cache` — real `pack build
 --publish` against a minimal locally-built CNB builder (busybox stack +
@@ -153,8 +164,10 @@ production image.
 
 gVisor: `runsc-container-sandbox`, `runsc-buildpack-sandbox` — assert the
 build actually runs inside the sandbox (a RUN step's `/proc/version` shows
-the Sentry kernel) and that layer commits persist across RUN steps. These
-require the rootful e2e agent.
+the Sentry kernel) and that layer commits persist across RUN steps. The
+container scenario also pulls the pushed image into empty vfs-backed Podman
+storage and executes it to verify its RUN marker and exact 65536-byte payload.
+These require the rootful e2e agent.
 
 ### L2 environment
 
@@ -174,8 +187,12 @@ require the rootful e2e agent.
 - ≥4 vCPU / 8 GiB RAM / 20 GiB free SSD. Do not share the agent with
   `build-linux`/`chart` (nested builds are CPU/disk-IO sensitive).
 - No kind, no kubectl.
-- The e2e registry is plain HTTP on a free loopback port; the fixture
-  `registries.conf` marks it insecure for the inner podman.
+- The off-cluster e2e registry is plain HTTP on a free loopback port; the
+  fixture `registries.conf` marks it insecure for inner podman. The on-cluster
+  fixture uses an isolated container network with disposable CA/server keys,
+  Basic auth, and `drycc-registry:5000` internally; host assertions use an
+  ephemeral published port. Private keys stay out of source/gateway/build;
+  only the gateway receives the public CA.
 
 ### Failure artifacts (L2)
 
@@ -198,7 +215,8 @@ the same script path:
 | rclone config/lsd/copyto | `tar-fetch-build` (real rclone S3 fetch) |
 | pack build (full argv) | `buildpack-build`, `buildpack-clear-cache` |
 | ps -C / pkill / sleep | exercised implicitly by every L2 scenario |
-| get_object script | `tar-fetch-extract` (L1, real script) + `tar-fetch-build` (L2, real S3) |
+| get_object/fetch-source scripts | `fetch-source-extract-cleanup` (L1) + `tar-fetch-build` (L2, real S3) |
+| gateway read/write scope | `gateway-path-scope` (real Caddy + Bearer registry) |
 
 ### Product observations surfaced by the suite
 

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+
+set -e
+
+: "${TAR_PATH:?TAR_PATH env required}"
+
+archive=$(mktemp /tmp/imagebuilder-source.XXXXXX)
+cleanup() {
+  rm -f "${archive}"
+}
+trap cleanup EXIT
+
+get_object "${archive}"
+tar -xzf "${archive}" -C /workspace

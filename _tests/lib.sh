@@ -92,6 +92,14 @@ assert_file_exists() {
   fi
 }
 
+assert_file_absent() {
+  local file=$1 label=$2
+  if [ -e "$file" ]; then
+    printf 'assert_file_absent FAILED [%s]: %s exists\n' "$label" "$file" >&2
+    return 1
+  fi
+}
+
 assert_not_zero() {
   local value=$1 label=$2
   if [ "$value" = "0" ]; then
@@ -217,9 +225,11 @@ run_prebuild() {
   local out="$E2E_TMP/${SCEN}.out"
   BUILD_RC=0
   set +e
+  # shellcheck disable=SC2030  # PATH is intentionally scoped to this invocation
   (
     cd "$WORKSPACE"
     export DRYCC_UID DRYCC_GID
+    export PATH="$DOUBLES:$PATH"
     # HOME is not set here: prebuild execs gosu, which resets HOME to the
     # target user's passwd home (/home/drycc) regardless.
     /imagebuilder/prebuild "$@"
@@ -228,24 +238,10 @@ run_prebuild() {
   set -e
 }
 
-# can_mount_rshared
-#
-# Probes whether this environment can perform `mount --make-rshared /`
-# (privileged container / root). Cached in SKIP_PREBUILD once resolved;
-# SKIP_PREBUILD=1 from the environment forces the degraded path.
-can_mount_rshared() {
-  mount --make-rshared / > /dev/null 2>&1
-}
-
+# Prebuild needs only chown/gosu now. SKIP_PREBUILD=1 remains a harness-only
+# escape hatch for invoking build directly; no mount capability probe is needed.
 resolve_privilege_mode() {
-  if [ "${SKIP_PREBUILD:-0}" != "1" ]; then
-    if can_mount_rshared; then
-      SKIP_PREBUILD=0
-    else
-      warn "cannot mount --make-rshared / (unprivileged runner); prebuild scenarios will SKIP"
-      SKIP_PREBUILD=1
-    fi
-  fi
+  SKIP_PREBUILD=${SKIP_PREBUILD:-0}
   export SKIP_PREBUILD
 }
 
@@ -357,6 +353,20 @@ exit 1
 EOF
   chmod 0755 "$pkill_double"
 
+  # A forbidden rshared mount is both observable and fatal in the focused
+  # prebuild scenario. Other mount invocations retain their real behavior.
+  local mount_double="$DOUBLES/mount"
+  cat > "$mount_double" <<'EOF'
+#!/usr/bin/env bash
+state=${DOUBLES_STATE:?DOUBLES_STATE required}
+printf '%s\n' "$*" >> "$state/calls-mount.log"
+if [ "$*" = "--make-rshared /" ]; then
+  exit 1
+fi
+exec /usr/bin/mount "$@"
+EOF
+  chmod 0755 "$mount_double"
+
   local sleep_double="$DOUBLES/sleep"
   cat > "$sleep_double" <<'EOF'
 #!/usr/bin/env bash
@@ -386,7 +396,9 @@ case "$1" in
     exit "$(rc_for lsd)"
     ;;
   copyto)
-    # rclone copyto <src> <dst>: materialize the fixture tgz at dst
+    # rclone copyto <src> <dst>: materialize the fixture tgz at dst and expose
+    # the destination so cleanup assertions can check the exact private file.
+    printf '%s' "$3" > "$state/copy-destination"
     if [ -n "${RCLONE_FIXTURE_TGZ:-}" ] && [ -f "$RCLONE_FIXTURE_TGZ" ]; then
       cp "$RCLONE_FIXTURE_TGZ" "$3"
     fi
@@ -404,14 +416,10 @@ state=${DOUBLES_STATE:?DOUBLES_STATE required}
 printf '%s\n' "$*" >> "$state/calls-curl.log"
 printf '%s\n' "$@" >> "$state/calls-curl.log.detail"
 
-# The gateway probes GET /v2/ against the upstream in two shapes: a status
-# probe (-s -o /dev/null -w '%{http_code}', HTTPS first then HTTP) and a header
-# probe (-sI on the selected scheme). The upstream is a plain-HTTP registry
-# here, so HTTPS probes answer 000 and HTTP probes answer the challenge (from
-# $state/probe/auth-header when prepared, otherwise an anonymous 200). The
-# gateway readiness probe (GET on the loopback gateway) answers 401 only when
-# the caddy double registered (proc-caddy marker), so a failed caddy startup
-# fails readiness.
+# The gateway probes GET /v2/ in two shapes: a status probe and a header
+# probe. Off-cluster fixtures remain HTTPS-000/HTTP-200-or-401 by default.
+# On-cluster scenarios opt into an HTTPS answer and may require the exact
+# public CA argument; HTTP remains available so accidental fallback is visible.
 if printf '%s' "$*" | grep -q "/v2/"; then
   if printf '%s' "$*" | grep -qE "127\.0\.0\.1:[0-9]+/v2/"; then
     if [ "$1" = "-s" ] && [ -f "$state/proc-caddy" ]; then
@@ -423,9 +431,20 @@ if printf '%s' "$*" | grep -q "/v2/"; then
   if printf '%s' "$*" | grep -q "https://"; then
     https_probe=true
   fi
+  ca_ok=true
+  if [ -f "$state/probe/require-ca" ] \
+      && ! printf '%s' "$*" | grep -Fq -- '--cacert /etc/imagebuilder/tls/ca.crt'; then
+    ca_ok=false
+  fi
   if printf '%s' "$*" | grep -q "http_code"; then
     if [ "$https_probe" = "true" ]; then
-      echo 000
+      if [ "$ca_ok" = "true" ] && [ -f "$state/probe/https-code" ]; then
+        cat "$state/probe/https-code"
+      else
+        echo 000
+      fi
+    elif [ -f "$state/probe/http-code" ]; then
+      cat "$state/probe/http-code"
     elif [ -f "$state/probe/auth-header" ]; then
       echo 401
     else
@@ -434,7 +453,7 @@ if printf '%s' "$*" | grep -q "/v2/"; then
     exit 0
   fi
   if [ "$1" = "-sI" ]; then
-    if [ "$https_probe" = "true" ]; then
+    if [ "$https_probe" = "true" ] && { [ "$ca_ok" != "true" ] || [ ! -f "$state/probe/https-code" ]; }; then
       exit 0
     fi
     if [ -f "$state/probe/auth-header" ]; then
@@ -465,8 +484,9 @@ case "$1" in
     exit 0
     ;;
   run)
-    # record the generated Caddyfile and the exported gateway env so
-    # scenarios can assert on them
+    # Record the exec'd process id, generated Caddyfile and exported gateway
+    # env. PID equality with the registry script proves foreground exec/PID 1.
+    echo "$$" > "$state/caddy.pid"
     config=""
     prev=""
     for arg in "$@"; do
@@ -482,10 +502,10 @@ case "$1" in
       echo "GATEWAY_CHALLENGE=${GATEWAY_CHALLENGE:-}"
       echo "GATEWAY_TOKEN_QUERY=${GATEWAY_TOKEN_QUERY:-}"
     } >> "$state/gateway-env.log"
+    echo "caddy double listening"
     if [ -f "$state/rc-caddy" ]; then
       exit "$(cat "$state/rc-caddy")"
     fi
-    echo "caddy double listening"
     : > "$state/proc-caddy"
     : > "$state/caddy-printed"
     exec /usr/bin/sleep 30
@@ -573,10 +593,130 @@ run_get_object() {
       # shellcheck disable=SC2163  # dynamic KEY=VALUE export; bash accepts `export "K=V"`
       export "$kv"
     done
-    exec gosu "${DRYCC_UID}" /usr/local/bin/get_object
+    exec gosu "${DRYCC_UID}" /usr/local/bin/get_object /tmp/custom-source.tgz
   ) > "$out" 2>&1
   BUILD_RC=$?
   set -e
+}
+
+# run_fetch_source [KEY=VALUE...]: invoke the real source-only role with its
+# storage credentials. The shared workspace is the only output that survives.
+run_fetch_source() {
+  local out="$E2E_TMP/${SCEN}.out"
+  BUILD_RC=0
+  set +e
+  # shellcheck disable=SC2030,SC2031  # role environment is intentionally scoped
+  (
+    cd "$WORKSPACE"
+    export DRYCC_UID DRYCC_GID
+    export DOUBLES_STATE="$STATE"
+    export PATH="$DOUBLES:$PATH"
+    export DRYCC_STORAGE_ACCESSKEY=key
+    export DRYCC_STORAGE_SECRETKEY=secret
+    export DRYCC_STORAGE_ENDPOINT=http://s3.example.com
+    export DRYCC_STORAGE_PATH_STYLE=true
+    export DRYCC_STORAGE_BUCKET=bucket
+    export TAR_PATH=apps/app.tgz
+    local kv
+    for kv in "$@"; do
+      # shellcheck disable=SC2163
+      export "$kv"
+    done
+    if [ "${SKIP_PREBUILD:-0}" = "1" ]; then
+      chown -R "${DRYCC_UID}:${DRYCC_GID}" /workspace
+      exec gosu "${DRYCC_UID}" /imagebuilder/fetch-source
+    fi
+    exec /imagebuilder/prebuild /imagebuilder/fetch-source
+  ) > "$out" 2>&1
+  BUILD_RC=$?
+  set -e
+}
+
+# Registry-role helpers. Async runs stop through the scenario EXIT trap after
+# assertions; sync runs are reserved for configurations that must fail.
+# shellcheck disable=SC2030,SC2031  # exports are consumed inside the role subshell
+_registry_exports() {
+  cd "$WORKSPACE"
+  export DRYCC_UID DRYCC_GID
+  export DOUBLES_STATE="$STATE"
+  export PATH="$DOUBLES:$PATH"
+  export DRYCC_REGISTRY_LOCATION=off-cluster
+  export DRYCC_REGISTRY_HOST=registry.example.com:5000
+  export DRYCC_REGISTRY_USERNAME=e2e-user
+  export DRYCC_REGISTRY_PASSWORD=e2e-pass
+  export DRYCC_REGISTRY_PROXY_HOST=127.0.0.1:5555
+  export GATEWAY_HOST=127.0.0.1:5555
+  export GATEWAY_USER=builder-user
+  export GATEWAY_PASS=builder-pass
+  export IMAGE_NAME=registry.example.com:5000/drycc/testapp:git-abc123
+  local kv
+  for kv in "$@"; do
+    # shellcheck disable=SC2163
+    export "$kv"
+  done
+}
+
+stop_registry() {
+  local pidfile pid
+  for pidfile in "$STATE/registry.pid" "$STATE/caddy.pid"; do
+    if [ -f "$pidfile" ]; then
+      pid=$(cat "$pidfile")
+      kill "$pid" > /dev/null 2>&1 || true
+    fi
+  done
+  if [ -n "${REGISTRY_PID:-}" ]; then
+    wait "$REGISTRY_PID" > /dev/null 2>&1 || true
+  fi
+}
+
+_run_registry() {
+  local mode=$1 out="$E2E_TMP/${SCEN}.out"
+  shift
+  BUILD_RC=0
+  REGISTRY_PID=
+  trap stop_registry EXIT
+  if [ "$mode" = "sync" ]; then
+    set +e
+    (
+      _registry_exports "$@"
+      exec /imagebuilder/registry
+    ) > "$out" 2>&1
+    BUILD_RC=$?
+    set -e
+    return 0
+  fi
+  set +e
+  (
+    _registry_exports "$@"
+    exec /imagebuilder/registry
+  ) > "$out" 2>&1 &
+  REGISTRY_PID=$!
+  set -e
+  printf '%s' "$REGISTRY_PID" > "$STATE/registry.pid"
+  local _
+  for _ in {1..50}; do
+    if [ -s "$STATE/Caddyfile" ] && [ -s "$STATE/caddy.pid" ]; then
+      break
+    fi
+    if ! kill -0 "$REGISTRY_PID" > /dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ ! -s "$STATE/Caddyfile" ] || [ ! -s "$STATE/caddy.pid" ]; then
+    set +e
+    wait "$REGISTRY_PID"
+    BUILD_RC=$?
+    set -e
+  fi
+}
+
+run_registry() {
+  _run_registry async "$@"
+}
+
+run_registry_sync() {
+  _run_registry sync "$@"
 }
 
 # pack_fixture_tgz <src-dir>: packs the fixture directory into a tarball the
@@ -634,6 +774,90 @@ start_local_registry() {
 
 stop_local_registry() {
   podman rm -f "$REGISTRY_NAME" > /dev/null 2>&1 || true
+}
+
+# Mandatory on-cluster HTTPS fixture. Only the serving keypair is mounted into
+# the registry; gateway containers receive the public CA alone.
+ONCLUSTER_REGISTRY_NAME="imagebuilder-e2e-oncluster-registry"
+ONCLUSTER_NETWORK=""
+ONCLUSTER_HOST_PORT=""
+ONCLUSTER_TMP=""
+ONCLUSTER_CA=""
+start_oncluster_registry() {
+  ONCLUSTER_NETWORK="imagebuilder-e2e-oncluster-net-${RANDOM}"
+  podman network create "$ONCLUSTER_NETWORK" > /dev/null
+  ONCLUSTER_TMP=$(mktemp -d "${E2E_TMP}/oncluster-registry.XXXXXX")
+  ONCLUSTER_CA="$ONCLUSTER_TMP/ca.crt"
+  openssl genrsa -out "$ONCLUSTER_TMP/ca.key" 2048 > /dev/null 2>&1
+  openssl req -new -x509 -key "$ONCLUSTER_TMP/ca.key" -out "$ONCLUSTER_CA" \
+    -days 1 -subj "/CN=imagebuilder-e2e-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" > /dev/null 2>&1
+  openssl genrsa -out "$ONCLUSTER_TMP/tls.key" 2048 > /dev/null 2>&1
+  openssl req -new -key "$ONCLUSTER_TMP/tls.key" -out "$ONCLUSTER_TMP/tls.csr" \
+    -subj "/CN=drycc-registry" > /dev/null 2>&1
+  cat > "$ONCLUSTER_TMP/tls.ext" <<'EOF'
+subjectAltName=DNS:drycc-registry
+extendedKeyUsage=serverAuth
+keyUsage=digitalSignature,keyEncipherment
+EOF
+  openssl x509 -req -in "$ONCLUSTER_TMP/tls.csr" -CA "$ONCLUSTER_CA" \
+    -CAkey "$ONCLUSTER_TMP/ca.key" -CAcreateserial -out "$ONCLUSTER_TMP/tls.crt" \
+    -days 1 -extfile "$ONCLUSTER_TMP/tls.ext" > /dev/null 2>&1
+
+  local password_hash
+  password_hash=$(podman run --rm --entrypoint /bin/bash "$IMAGE" -c \
+    'source /usr/bin/init-stack >/dev/null; caddy hash-password --plaintext e2e-pass' 2> /dev/null) \
+    || fail "could not hash the disposable on-cluster credential"
+  printf 'e2e-user:%s\n' "$password_hash" > "$ONCLUSTER_TMP/htpasswd"
+
+  podman rm -f "$ONCLUSTER_REGISTRY_NAME" > /dev/null 2>&1 || true
+  podman run -d --name "$ONCLUSTER_REGISTRY_NAME" \
+    --network "$ONCLUSTER_NETWORK" --network-alias drycc-registry \
+    -p 127.0.0.1::5000 \
+    -e REGISTRY_HTTP_ADDR=:5000 \
+    -e REGISTRY_STORAGE_DELETE_ENABLED=true \
+    -e REGISTRY_AUTH=htpasswd \
+    -e REGISTRY_AUTH_HTPASSWD_REALM=basic-realm \
+    -e REGISTRY_AUTH_HTPASSWD_PATH=/htpasswd \
+    -e REGISTRY_HTTP_TLS_CERTIFICATE=/tls/tls.crt \
+    -e REGISTRY_HTTP_TLS_KEY=/tls/tls.key \
+    -v "$ONCLUSTER_TMP/tls.crt:/tls/tls.crt:ro,Z" \
+    -v "$ONCLUSTER_TMP/tls.key:/tls/tls.key:ro,Z" \
+    -v "$ONCLUSTER_TMP/htpasswd:/htpasswd:ro,Z" \
+    docker.io/library/registry:2 > /dev/null
+  local mapping
+  mapping=$(podman port "$ONCLUSTER_REGISTRY_NAME" 5000/tcp | head -n 1)
+  ONCLUSTER_HOST_PORT=${mapping##*:}
+  [ -n "$ONCLUSTER_HOST_PORT" ] || fail "could not determine the on-cluster fixture host port"
+  local code=000
+  local _
+  for _ in {1..30}; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$ONCLUSTER_CA" \
+      --resolve "drycc-registry:${ONCLUSTER_HOST_PORT}:127.0.0.1" \
+      "https://drycc-registry:${ONCLUSTER_HOST_PORT}/v2/" 2> /dev/null || echo 000)
+    [ "$code" = "401" ] && break
+    sleep 1
+  done
+  if [ "$code" != "401" ]; then
+    podman logs "$ONCLUSTER_REGISTRY_NAME" >&2
+    fail "verified on-cluster HTTPS registry did not become ready (HTTP $code)"
+  fi
+  log "on-cluster HTTPS registry ready at drycc-registry:5000"
+}
+
+stop_oncluster_registry() {
+  podman rm -f "$ONCLUSTER_REGISTRY_NAME" > /dev/null 2>&1 || true
+  if [ -n "$ONCLUSTER_NETWORK" ]; then
+    podman network rm "$ONCLUSTER_NETWORK" > /dev/null 2>&1 || true
+    ONCLUSTER_NETWORK=""
+    ONCLUSTER_HOST_PORT=""
+  fi
+  if [ -n "$ONCLUSTER_TMP" ]; then
+    rm -rf "$ONCLUSTER_TMP"
+    ONCLUSTER_TMP=""
+    ONCLUSTER_CA=""
+  fi
 }
 
 # start_bearer_registry: a registry:2 with token authentication, backed by a
@@ -707,7 +931,10 @@ start_bearer_registry() {
 
 stop_bearer_registry() {
   podman rm -f "$BEARER_REGISTRY_NAME" "$BEARER_TOKEN_NAME" > /dev/null 2>&1 || true
-  [ -n "$BEARER_TMP" ] && rm -rf "$BEARER_TMP"
+  if [ -n "$BEARER_TMP" ]; then
+    rm -rf "$BEARER_TMP"
+    BEARER_TMP=""
+  fi
 }
 
 # start_s3_fixture: serves $E2E_TMP/s3 over the rclone S3 server on a free
@@ -775,6 +1002,19 @@ assert_manifest() {
   fi
 }
 
+assert_manifest_oncluster() {
+  local repo=$1 tag=$2 code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -u e2e-user:e2e-pass \
+    --cacert "$ONCLUSTER_CA" \
+    --resolve "drycc-registry:${ONCLUSTER_HOST_PORT}:127.0.0.1" \
+    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "https://drycc-registry:${ONCLUSTER_HOST_PORT}/v2/${repo}/manifests/${tag}")
+  if [ "$code" != "200" ]; then
+    printf 'assert_manifest_oncluster FAILED: http %s for %s:%s\n' "$code" "$repo" "$tag" >&2
+    return 1
+  fi
+}
+
 # assert_manifest_bearer <reg-host> <repo> <tag>: assert a manifest exists on
 # a token-authenticated registry, exchanging the e2e credentials for a token
 # with the repository scope first.
@@ -809,12 +1049,26 @@ assert_manifest_absent() {
   fi
 }
 
+# Pull into empty Podman storage and execute checks inside that pulled image;
+# a manifest-only assertion cannot catch empty or missing RUN layers.
+assert_fresh_image_content() {
+  local ref=$1 fresh="$E2E_TMP/fresh-${E2E_SCEN}"
+  rm -rf "$fresh"
+  mkdir -p "$fresh/storage" "$fresh/run"
+  podman --root "$fresh/storage" --runroot "$fresh/run" --storage-driver vfs \
+    pull --tls-verify=false "$ref" >> "$E2E_OUT" 2>&1
+  podman --root "$fresh/storage" --runroot "$fresh/run" --storage-driver vfs \
+    run --rm --network none "$ref" sh -c \
+    '[ "$(cat /probe.txt)" = "cross-step-persistence" ] && [ "$(wc -c < /payload.bin)" -eq 65536 ]' \
+    >> "$E2E_OUT" 2>&1
+}
+
 # new_e2e_scenario <name>: fresh workspace/home/etc dirs + output globals.
 new_e2e_scenario() {
   E2E_SCEN=$1
   local base="$E2E_TMP/$1"
   rm -rf "$base"
-  mkdir -p "$base/workspace" "$base/home" "$base/etc"
+  mkdir -p "$base/workspace" "$base/home" "$base/etc" "$base/build-etc"
   # The home volume is mounted over the image's /home/drycc, whose baked
   # ownership (1001) the mount replaces; the build script (uid 1001) must be
   # able to create ~/.config there. On rootful agents container uid 1001 maps
@@ -829,18 +1083,16 @@ new_e2e_scenario() {
   E2E_WS="$base/workspace"
   E2E_HOME="$base/home"
   E2E_ETC="$base/etc"
+  E2E_BUILD_ETC="$base/build-etc"
   E2E_OUT="$base/run.out"
   E2E_RC=0
 }
 
-# prepare_etc: writes the standard /etc/imagebuilder fixture content for the
-# current scenario (buildpacks, registries.conf, auths.json). The buildpacks
-# entry mirrors the platform builder baked into the image at build time,
-# ${DEV_REGISTRY}/drycc/buildpacks:${CODENAME} — both are Woodpecker-injected
-# and required; the e2e orchestrator guards and exports them. The e2e
-# registry is plain HTTP, so registries.conf marks it insecure — the inner
-# podman pulls (busybox base, CNB builder) and the login/push path depend
-# on it.
+# prepare_etc: writes the original fixture config. The gateway may see its
+# disposable registry auth; prepare_build_etc later copies only public build
+# config and an empty auth file. The buildpacks entry mirrors the builder baked
+# into the image at build time. The off-cluster registry is plain HTTP, so
+# registries.conf marks it insecure for inner podman pulls.
 prepare_etc() {
   printf '%s/drycc/buildpacks:%s\n' "$DEV_REGISTRY" "$CODENAME" > "$E2E_ETC/buildpacks"
   printf '%s/drycc/lifecycle:%s\n' "$DEV_REGISTRY" "$CODENAME" > "$E2E_ETC/lifecycle"
@@ -855,33 +1107,175 @@ prepare_etc() {
     "$REG_HOST" > "$E2E_ETC/auths.json"
 }
 
-# run_imagebuilder [KEY=VALUE...]: runs the production image's real
-# entrypoint chain against the scenario mounts; output to $E2E_OUT, exit
-# code in $E2E_RC.
-run_imagebuilder() {
-  # DRYCC_UID/DRYCC_GID are deliberately NOT passed: the image bakes them
-  # as ENV, and Builder-created Jobs run with no explicit values. Passing
-  # them here would hide a regression of that image-level default.
-  local args=(
-    --privileged --network host
-    -e HOME=/home/drycc
-    -v "$E2E_WS:/workspace"
+GATEWAY_CONTAINER=""
+GATEWAY_HOST=""
+GATEWAY_USER=""
+GATEWAY_PASS=""
+
+stop_gateway() {
+  if [ -n "$GATEWAY_CONTAINER" ]; then
+    if [ -n "${E2E_SCEN:-}" ] && [ -d "$E2E_TMP/$E2E_SCEN" ]; then
+      podman logs "$GATEWAY_CONTAINER" > "$E2E_TMP/$E2E_SCEN/gateway.log" 2>&1 || true
+    fi
+    podman rm -f "$GATEWAY_CONTAINER" > /dev/null 2>&1 || true
+    GATEWAY_CONTAINER=""
+  fi
+}
+
+# start_gateway [KEY=VALUE...]: run the same image as a foreground native
+# gateway container. Only registry env and the public CA are mounted/passed.
+start_gateway() {
+  stop_gateway
+  local location=off-cluster image_name="" supplied_host="" proxy_host="" network=host kv
+  for kv in "$@"; do
+    case "$kv" in
+      DRYCC_REGISTRY_LOCATION=*) location=${kv#*=} ;;
+      IMAGE_NAME=*) image_name=${kv#*=} ;;
+      GATEWAY_HOST=*) supplied_host=${kv#*=} ;;
+      DRYCC_REGISTRY_PROXY_HOST=*) proxy_host=${kv#*=} ;;
+    esac
+  done
+  [ -n "$image_name" ] || fail "start_gateway requires IMAGE_NAME"
+  if [ -n "$supplied_host" ]; then
+    GATEWAY_HOST="$supplied_host"
+  elif [ -n "$proxy_host" ]; then
+    GATEWAY_HOST="$proxy_host"
+  else
+    GATEWAY_HOST="127.0.0.1:$(free_port)"
+  fi
+  GATEWAY_USER="job-$(openssl rand -hex 8)"
+  GATEWAY_PASS=$(openssl rand -base64 32)
+  GATEWAY_CONTAINER="imagebuilder-e2e-gateway-${E2E_SCEN//[^A-Za-z0-9_-]/-}-${RANDOM}"
+  if [ "$location" = "on-cluster" ]; then
+    [ -n "$ONCLUSTER_NETWORK" ] || fail "on-cluster gateway requires its fixture network"
+    network="$ONCLUSTER_NETWORK"
+  fi
+
+  local args=(run -d --name "$GATEWAY_CONTAINER" --network "$network"
     -v "$E2E_ETC:/etc/imagebuilder:ro"
+    -e "DRYCC_REGISTRY_LOCATION=$location"
+    -e "IMAGE_NAME=$image_name"
+    -e "GATEWAY_HOST=$GATEWAY_HOST"
+    -e "GATEWAY_USER=$GATEWAY_USER"
+    -e "GATEWAY_PASS=$GATEWAY_PASS")
+  for kv in "$@"; do
+    case "$kv" in
+      DRYCC_REGISTRY_HOST=*|DRYCC_REGISTRY_USERNAME=*|DRYCC_REGISTRY_PASSWORD=*|LOG_LEVEL=*)
+        args+=(-e "$kv")
+        ;;
+    esac
+  done
+  args+=(--entrypoint /bin/bash "$IMAGE" -c
+    'source /usr/bin/init-stack >/dev/null; exec /imagebuilder/prebuild /imagebuilder/registry')
+  podman "${args[@]}" > /dev/null
+
+  local code=000 ready=false
+  local _
+  for _ in {1..30}; do
+    if [ "$location" = "on-cluster" ]; then
+      code=$(podman exec "$GATEWAY_CONTAINER" /usr/bin/curl \
+        -s -o /dev/null -w '%{http_code}' -u "$GATEWAY_USER:$GATEWAY_PASS" \
+        "http://${GATEWAY_HOST}/v2/" 2> /dev/null || echo 000)
+    else
+      code=$(curl -s -o /dev/null -w '%{http_code}' -u "$GATEWAY_USER:$GATEWAY_PASS" \
+        "http://${GATEWAY_HOST}/v2/" 2> /dev/null || echo 000)
+    fi
+    if [ "$code" = "200" ] || [ "$code" = "401" ]; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" != "true" ]; then
+    podman logs "$GATEWAY_CONTAINER" >&2 || true
+    stop_gateway
+    fail "foreground gateway did not become ready at ${GATEWAY_HOST} (HTTP $code)"
+  fi
+}
+
+run_source() {
+  local args=(--rm --network host -v "$E2E_WS:/workspace" --entrypoint /bin/bash)
+  local kv
+  for kv in "$@"; do
+    case "$kv" in
+      DRYCC_STORAGE_*=*|TAR_PATH=*|RCLONE_*=*) args+=(-e "$kv") ;;
+    esac
+  done
+  podman run "${args[@]}" "$IMAGE" -c \
+    'source /usr/bin/init-stack >/dev/null; exec /imagebuilder/prebuild /imagebuilder/fetch-source' \
+    >> "$E2E_OUT" 2>&1
+}
+
+prepare_build_etc() {
+  rm -rf "$E2E_BUILD_ETC"
+  mkdir -p "$E2E_BUILD_ETC"
+  local file
+  for file in buildpacks lifecycle registries.conf; do
+    if [ -f "$E2E_ETC/$file" ]; then
+      cp "$E2E_ETC/$file" "$E2E_BUILD_ETC/$file"
+    fi
+  done
+  # The build authenticates only to the loopback gateway. No long-lived
+  # registry auth or CA/private-key material is mounted into this role.
+  printf '{\n  "auths": {}\n}\n' > "$E2E_BUILD_ETC/auths.json"
+}
+
+# run_imagebuilder [KEY=VALUE...]: source init (when TAR_PATH is present),
+# foreground gateway sidecar, then build-only main container. The build gets a
+# prepared workspace and random GATEWAY_* values, never source/registry secrets.
+run_imagebuilder() {
+  local tar_path="" location=off-cluster kv
+  for kv in "$@"; do
+    case "$kv" in
+      TAR_PATH=*) tar_path=${kv#*=} ;;
+      DRYCC_REGISTRY_LOCATION=*) location=${kv#*=} ;;
+    esac
+  done
+  : > "$E2E_OUT"
+  E2E_RC=0
+  if [ -n "$tar_path" ]; then
+    set +e
+    run_source "$@"
+    E2E_RC=$?
+    set -e
+    if [ "$E2E_RC" -ne 0 ]; then
+      return 0
+    fi
+  fi
+  start_gateway "$@"
+  prepare_build_etc
+
+  # DRYCC_UID/DRYCC_GID come from the image, matching builder-created Jobs.
+  local network_args=(--network host)
+  if [ "$location" = "on-cluster" ]; then
+    network_args=(--network "container:${GATEWAY_CONTAINER}")
+  fi
+  local args=(
+    --privileged "${network_args[@]}"
+    -e HOME=/home/drycc
+    -e "GATEWAY_HOST=$GATEWAY_HOST"
+    -e "GATEWAY_USER=$GATEWAY_USER"
+    -e "GATEWAY_PASS=$GATEWAY_PASS"
+    -v "$E2E_WS:/workspace"
+    -v "$E2E_BUILD_ETC:/etc/imagebuilder:ro"
     -v "$E2E_HOME:/home/drycc"
   )
   if [ -e /dev/fuse ]; then
     args+=(--device /dev/fuse)
   fi
-  local kv
   for kv in "$@"; do
-    args+=(-e "$kv")
+    case "$kv" in
+      DRYCC_REGISTRY_HOST=*|DRYCC_REGISTRY_USERNAME=*|DRYCC_REGISTRY_PASSWORD=*|DRYCC_REGISTRY_PROXY_HOST=*|DRYCC_STORAGE_*=*|TAR_PATH=*|GATEWAY_*=*|RCLONE_*=*)
+        ;;
+      *) args+=(-e "$kv") ;;
+    esac
   done
   args+=("$IMAGE")
-  E2E_RC=0
   set +e
-  podman run --rm "${args[@]}" > "$E2E_OUT" 2>&1
+  podman run --rm "${args[@]}" >> "$E2E_OUT" 2>&1
   E2E_RC=$?
   set -e
+  stop_gateway
 }
 
 # check_rootful: the suite requires a rootful podman agent (nested inner
@@ -919,9 +1313,9 @@ run_build() {
     # resets HOME to the target user's passwd home (/home/drycc).
     export DRYCC_STACK=container
     export DRYCC_REGISTRY_LOCATION=off-cluster
-    export DRYCC_REGISTRY_USERNAME=e2e-user
-    export DRYCC_REGISTRY_PASSWORD=e2e-pass
-    export DRYCC_REGISTRY_HOST=registry.example.com:5000
+    export GATEWAY_HOST=127.0.0.1:5555
+    export GATEWAY_USER=job-deadbeefcafe1234
+    export GATEWAY_PASS=cmFuZG9tLXNlY3JldC1wYXNz
     export IMAGE_NAME=registry.example.com:5000/drycc/testapp:git-abc123
     local kv
     for kv in "$@"; do
