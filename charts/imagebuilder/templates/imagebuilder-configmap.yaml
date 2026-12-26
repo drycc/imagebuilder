@@ -10,7 +10,7 @@ data:
   auths.json: |
     {
         "auths": {
-            "registry.drycc.cc": {
+            "registry.drycc.dev": {
               "auth": "YW5vbnltb3VzOmFub255bW91cw=="
             }
         }

@@ -1,5 +1,5 @@
 # Drycc imagebuilder v3
-[![Build Status](https://woodpecker.drycc.cc/api/badges/drycc/imagebuilder/status.svg)](https://woodpecker.drycc.cc/drycc/imagebuilder)
+[![Build Status](https://woodpecker.drycc.dev/api/badges/drycc/imagebuilder/status.svg)](https://woodpecker.drycc.dev/drycc/imagebuilder)
 
 Drycc (pronounced DAY-iss) Workflow is an open source Platform as a Service (PaaS) that adds a developer-friendly layer to any [Kubernetes](http://kubernetes.io) cluster, making it easy to deploy and manage applications on your own servers.
 
@@ -21,7 +21,7 @@ It can be configured through `.build-arg`, argument=value to supply to the build
 
 ## Container config
 
-Normally, in container mode, as long as there is a Dockerfile in the root directory, it is sufficient, but we can use [drycc config path](https://www.drycc.cc/docs/applications/using-dryccpath/) to configure the build process more finely.
+Normally, in container mode, as long as there is a Dockerfile in the root directory, it is sufficient, but we can use [drycc config path](https://www.drycc.dev/docs/applications/using-dryccpath/) to configure the build process more finely.
 
 ## Buildpack config
 

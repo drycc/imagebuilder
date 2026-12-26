@@ -10,8 +10,8 @@ Authoritative matrix: `/tmp/opencode/imagebuilder-credential-isolation-task4/run
 
 | Component | Commit | Image / chart evidence |
 |---|---|---|
-| Registry | `7e1b2282f742054f25cc29cc434caa366b44fc90` | `registry.drycc.cc/drycc/registry:canary`, image ID `5fcfdddd15a71dd96ba2b4a954b227c73237f671bb338188509601aafef850c0`; reviewed `charts/registry` |
-| Imagebuilder | Production source `acca1902d3defeef9dcf79fc7d415bd03d3a7507`; acceptance worktree `bc30380ccbc9de97d2418e86ca0bf669bfb37abf` | `registry.drycc.cc/drycc/imagebuilder:git-e7ccd5a`, image ID `5cc78ddbf9cf29ba2ba5ab602f670f7859044ba56bf5f395d77a2865c59ae02b`; this is the full production artifact recorded by Task 2's production-build log, not the lightweight L1 `.test` image |
+| Registry | `7e1b2282f742054f25cc29cc434caa366b44fc90` | `registry.drycc.dev/drycc/registry:canary`, image ID `5fcfdddd15a71dd96ba2b4a954b227c73237f671bb338188509601aafef850c0`; reviewed `charts/registry` |
+| Imagebuilder | Production source `acca1902d3defeef9dcf79fc7d415bd03d3a7507`; acceptance worktree `bc30380ccbc9de97d2418e86ca0bf669bfb37abf` | `registry.drycc.dev/drycc/imagebuilder:git-e7ccd5a`, image ID `5cc78ddbf9cf29ba2ba5ab602f670f7859044ba56bf5f395d77a2865c59ae02b`; this is the full production artifact recorded by Task 2's production-build log, not the lightweight L1 `.test` image |
 | Builder | `9b800fff669229da15928791e7fd460252cec131` | reviewed `charts/builder/files/job.yaml`, loaded and constructed through `loadImagebuilderJobTemplate` / `newImagebuilderJob`; final validation and Task 4 harness |
 
 The repeatable harness freshly generated and verified the source/image SHA-256 evidence in run 20; these files were not copied from run 16. The source and image copies of `build`, `registry`, `fetch-source`, `prebuild`, `start-proxy`, and `registry.conf.tpl` have matching hashes, and the hash assertion rejects mismatched, missing, reordered, or malformed lines. The image IDs, cluster version, production-tool preflight, and hashes are preserved in:
@@ -46,7 +46,7 @@ Authoritative real Kubernetes acceptance:
 cd /home/duanhongyi/.local/share/opencode/worktree/f0e5bf/builder-credential-isolation
 REGISTRY_REPO=/home/duanhongyi/.local/share/opencode/worktree/5a9324/registry-mandatory-tls \
 IMAGEBUILDER_REPO=/home/duanhongyi/.local/share/opencode/worktree/10bda9/imagebuilder-credential-isolation \
-IMAGEBUILDER_IMAGE=registry.drycc.cc/drycc/imagebuilder:git-e7ccd5a \
+IMAGEBUILDER_IMAGE=registry.drycc.dev/drycc/imagebuilder:git-e7ccd5a \
 ACCEPTANCE_RESULTS="/tmp/opencode/imagebuilder-credential-isolation-task4/run-$(date +%Y%m%d-%H%M%S)-$$" \
 KUBE_CONTEXT=lvm-mn MINIKUBE_PROFILE=lvm-mn \
   testdata/bin/test-imagebuilder-credential-isolation --run
@@ -58,7 +58,7 @@ Supplemental verification:
 
 ```bash
 # imagebuilder
-SKIP_PREBUILD=1 CODENAME=trixie DEV_REGISTRY=registry.drycc.cc make test-functional
+SKIP_PREBUILD=1 CODENAME=trixie DEV_REGISTRY=registry.drycc.dev make test-functional
 # 39 scenarios: 39 passed, 0 skipped, 0 failed
 
 # registry

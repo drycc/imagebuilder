@@ -1,8 +1,8 @@
 imageOrg: "drycc"
 imagePullPolicy: "Always"
 imageTag: "canary"
-imageRegistry: "registry.drycc.cc"
+imageRegistry: "registry.drycc.dev"
 codename: trixie
 containerRegistries: |
-  unqualified-search-registries = ["registry.drycc.cc"]
+  unqualified-search-registries = ["registry.drycc.dev"]
   short-name-mode="permissive"

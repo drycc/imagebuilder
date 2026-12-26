@@ -14,7 +14,7 @@
 
 - **Zero changes** to `rootfs/imagebuilder/prebuild`, `rootfs/imagebuilder/build`, `rootfs/usr/local/bin/get_object`. Read them before each task that asserts on their behavior.
 - Controller conventions: orchestrators own `set -Eeuo pipefail`; `lib.sh` never enables `set -e`; CLI supports `--list` / `--only <name>`; env vars `PROFILE`, `E2E_ONLY`, `E2E_KEEP`; colored `log`/`warn`/`fail`.
-- Test image: `FROM registry.drycc.cc/drycc/base:${CODENAME}`, adds only `install-packages procps psmisc` and `install-stack` of jq `1.8.2`, yq `4.54.1`, gosu `1.20` (versions copied from prod `rootfs/Dockerfile`). Creates `drycc` user uid/gid 1001 with subuid/subgid `200000-201000`.
+- Test image: `FROM registry.drycc.dev/drycc/base:${CODENAME}`, adds only `install-packages procps psmisc` and `install-stack` of jq `1.8.2`, yq `4.54.1`, gosu `1.20` (versions copied from prod `rootfs/Dockerfile`). Creates `drycc` user uid/gid 1001 with subuid/subgid `200000-201000`.
 - The build script reads `/etc/imagebuilder/buildpacks` **unconditionally** (build:107) and copies `/opt/drycc/podman/etc/containers/*` (build:81, glob must match). Every test environment provides both: the test image bakes defaults; L2 mounts fixtures; scenarios may overwrite as root.
 - `build` runs as uid 1001 via gosu; gosu does not reset `HOME`, so the harness sets `HOME` per scenario to a dir owned by 1001. `DRYCC_UID=1001` and `DRYCC_GID=1001` are set except in `prebuild-image-default`, which deliberately relies on the image's ENV defaults.
 - The podman alias (build:11) prefixes every double invocation with `--log-level error --cgroup-manager=cgroupfs --events-backend file`.
@@ -51,7 +51,7 @@ The "software" here is the test suite itself. Failure modes most likely to bite 
 
 - [ ] **Step 1: Write `rootfs/Dockerfile.test`**
 
-Model on prod `rootfs/Dockerfile` but without podman/pack/caddy/rclone. Key requirements: `ARG CODENAME`, base `registry.drycc.cc/drycc/base:${CODENAME}`; `install-packages procps psmisc`; `install-stack` jq/yq/gosu at the pinned versions; `groupadd`/`useradd` drycc uid/gid 1001; `usermod --add-subuids 200000-201000 --add-subgids 200000-201000 drycc`; create `/etc/imagebuilder/` containing a default `buildpacks` file (content: `registry.drycc.cc/drycc/buildpacks:trixie`) and `/opt/drycc/podman/etc/containers/registries.conf` (content: `unqualified-search-registries = ["registry.drycc.cc"]`); `chown -R 1001:1001 /home/drycc`; prod's cleanup block (rm /usr/share/doc etc. + `mkdir -p /usr/share/man/man{1..8}`); `ADD . /`; `WORKDIR /workspace`. Note: `rootfs/.dockerignore` excludes `Dockerfile.*` from the context — that is fine, the test Dockerfile does not need to exist inside the image.
+Model on prod `rootfs/Dockerfile` but without podman/pack/caddy/rclone. Key requirements: `ARG CODENAME`, base `registry.drycc.dev/drycc/base:${CODENAME}`; `install-packages procps psmisc`; `install-stack` jq/yq/gosu at the pinned versions; `groupadd`/`useradd` drycc uid/gid 1001; `usermod --add-subuids 200000-201000 --add-subgids 200000-201000 drycc`; create `/etc/imagebuilder/` containing a default `buildpacks` file (content: `registry.drycc.dev/drycc/buildpacks:trixie`) and `/opt/drycc/podman/etc/containers/registries.conf` (content: `unqualified-search-registries = ["registry.drycc.dev"]`); `chown -R 1001:1001 /home/drycc`; prod's cleanup block (rm /usr/share/doc etc. + `mkdir -p /usr/share/man/man{1..8}`); `ADD . /`; `WORKDIR /workspace`. Note: `rootfs/.dockerignore` excludes `Dockerfile.*` from the context — that is fine, the test Dockerfile does not need to exist inside the image.
 
 - [ ] **Step 2: Write `_tests/lib.sh`**
 
@@ -71,7 +71,7 @@ Add `_tests/.artifacts/` (L1 writes per-scenario logs and copies of state there 
 
 - [ ] **Step 6: Build and run, verify both paths**
 
-Run: `DEV_REGISTRY=registry.drycc.cc make podman-build-test` — expect a successful build (first build pulls the base and stacks; several minutes).
+Run: `DEV_REGISTRY=registry.drycc.dev make podman-build-test` — expect a successful build (first build pulls the base and stacks; several minutes).
 Run: `make test-functional` — expect: on this rootless-podman machine either full PASS or the three privilege-dependent prebuild scenarios SKIP via the probe (mount denied under rootless), exit 0, summary line printed.
 Run: `SKIP_PREBUILD=1 make test-functional` — expect the SKIP path taken deterministically: 0 failed, 3 skipped (proves Review Focus #3).
 Run: `make test-style` — shellcheck passes including the two new `_tests/*.sh` (needs `DEV_REGISTRY` for the go-dev image).
@@ -207,7 +207,7 @@ git commit -m "test(functional): add caddy double and registry branch scenarios"
 
 - [ ] **Step 1: Add scenarios**
 
-- `pack-builder-config`: the platform builder uses trusted creator mode — `calls-pack.log` contains `--builder registry.drycc.cc/drycc/buildpacks:trixie --trust-builder` and never `--lifecycle-image`; a workspace `.pack-builder` containing `registry.example.com/custom/builder:1` is ignored and never replaces the platform builder.
+- `pack-builder-config`: the platform builder uses trusted creator mode — `calls-pack.log` contains `--builder registry.drycc.dev/drycc/buildpacks:trixie --trust-builder` and never `--lifecycle-image`; a workspace `.pack-builder` containing `registry.example.com/custom/builder:1` is ignored and never replaces the platform builder.
 - `buildpack-command`: full invocation line equals (token order per build): `pack build $IMAGE_NAME --builder <builder> --trust-builder --env DRYCC_APP=testapp --docker-host unix:///run/podman/podman.sock --previous-image registry.example.com:5000/drycc/testapp:latest --publish --cache-image registry.example.com:5000/drycc/testapp:cache --tag registry.example.com:5000/drycc/testapp:latest --default-process web --env-file <home>/.config/build-arg --network host`; log contains `PACK_VOLUME_KEY=testapp` and `DOCKER_HOST=unix:///run/podman/podman.sock` (proves the `podman info` double fed `DOCKER_HOST`); env-file dump contains `FOO=bar`; rc 0.
 - `buildpack-project-buildpacks-rejected`: a non-empty `build.buildpacks` list in `project.toml` fails before pack with `external buildpacks in project.toml are not supported`; an empty list retains the trusted creator path.
 - `buildpack-clear-cache`: workspace with `.clear-cache` → invocation line ends with `--clear-cache`.
@@ -263,7 +263,7 @@ git commit -m "test(functional): add suite self-check, artifacts and L1 README"
 
 **Interfaces:**
 - Consumes: `make podman-build` (prod image), `_tests/fixtures/etc/*`, `_tests/fixtures/apps/*`.
-- Produces (used by Tasks 8–10): env defaults `PROFILE=core`, `E2E_ONLY`, `E2E_KEEP=0`, `DEV_REGISTRY=registry.drycc.cc`, `CODENAME=trixie`, `VERSION=git-<sha>`; `E2E_TMP` artifacts dir; scenario runner retries a failed scenario once before counting it failed (design §12 flakiness mitigation, logged with `warn`); functions `start_local_registry` (runs `registry:2` on a free 127.0.0.1 port, echoes `REG_HOST` like `127.0.0.1:34567`, pushes busybox into it as `$REG_HOST/library/busybox`), `start_s3_fixture` (`rclone serve s3` on a free port over `$E2E_TMP/s3` with `--auth-key e2e-user,e2e-pass`, echoing `S3_URL`/creds; installs rclone to `$E2E_TMP/bin` if missing — controller's kind-install precedent), `free_port` (probe-based), `run_imagebuilder <workspace> <etc-dir> <env-map...>` (the `podman run --privileged --network host [--device /dev/fuse when present] -e HOME=/home/drycc -e DRYCC_UID=1001 -e DRYCC_GID=1001 -v <ws>:/workspace -v <etc>:/etc/imagebuilder:ro -v <home>:/home/drycc --rm $IMAGE` wrapper, capturing output + rc), `assert_manifest <REG_HOST> <repo> <tag>` (HEAD/GET on `/v2/<repo>/manifests/<tag>` returns 200), scenario registry `CORE_SCENARIOS`/`EXTENDED_SCENARIOS` with `scenario_<name>` functions, `--list`/`--only`, rootful capability check (fail fast with a clear diagnostic — design §8.3).
+- Produces (used by Tasks 8–10): env defaults `PROFILE=core`, `E2E_ONLY`, `E2E_KEEP=0`, `DEV_REGISTRY=registry.drycc.dev`, `CODENAME=trixie`, `VERSION=git-<sha>`; `E2E_TMP` artifacts dir; scenario runner retries a failed scenario once before counting it failed (design §12 flakiness mitigation, logged with `warn`); functions `start_local_registry` (runs `registry:2` on a free 127.0.0.1 port, echoes `REG_HOST` like `127.0.0.1:34567`, pushes busybox into it as `$REG_HOST/library/busybox`), `start_s3_fixture` (`rclone serve s3` on a free port over `$E2E_TMP/s3` with `--auth-key e2e-user,e2e-pass`, echoing `S3_URL`/creds; installs rclone to `$E2E_TMP/bin` if missing — controller's kind-install precedent), `free_port` (probe-based), `run_imagebuilder <workspace> <etc-dir> <env-map...>` (the `podman run --privileged --network host [--device /dev/fuse when present] -e HOME=/home/drycc -e DRYCC_UID=1001 -e DRYCC_GID=1001 -v <ws>:/workspace -v <etc>:/etc/imagebuilder:ro -v <home>:/home/drycc --rm $IMAGE` wrapper, capturing output + rc), `assert_manifest <REG_HOST> <repo> <tag>` (HEAD/GET on `/v2/<repo>/manifests/<tag>` returns 200), scenario registry `CORE_SCENARIOS`/`EXTENDED_SCENARIOS` with `scenario_<name>` functions, `--list`/`--only`, rootful capability check (fail fast with a clear diagnostic — design §8.3).
 - Rootful check: `[ "$(id -u)" = 0 ] || fail` plus a probe `podman run --rm --privileged <built-image> mount --make-rshared /`.
 
 - [ ] **Step 1: Write the harness + first scenario**
@@ -272,7 +272,7 @@ git commit -m "test(functional): add suite self-check, artifacts and L1 README"
 
 - [ ] **Step 2: Verify locally where possible**
 
-Run: `DEV_REGISTRY=registry.drycc.cc make test-e2e` — expect: prod image builds, registry + s3 fixtures start, the inner podman build runs for real (first inner build pulls busybox from the local registry through the container's host network). If the local machine is rootless-podman, the rootful check fails fast with the diagnostic — that is the designed behavior; in that case verify on a rootful runner (or `sudo podman`) and note it in the task report. The manifest assertion must be observed passing at least once before this task is done.
+Run: `DEV_REGISTRY=registry.drycc.dev make test-e2e` — expect: prod image builds, registry + s3 fixtures start, the inner podman build runs for real (first inner build pulls busybox from the local registry through the container's host network). If the local machine is rootless-podman, the rootful check fails fast with the diagnostic — that is the designed behavior; in that case verify on a rootful runner (or `sudo podman`) and note it in the task report. The manifest assertion must be observed passing at least once before this task is done.
 
 - [ ] **Step 3: Commit**
 
@@ -300,7 +300,7 @@ git commit -m "test(e2e): add L2 harness and off-cluster real build scenario"
 
 - [ ] **Step 2: Verify**
 
-Run: `DEV_REGISTRY=registry.drycc.cc PROFILE=core bash _tests/imagebuilder-e2e.sh` — all six core scenarios PASS (on a rootful runner; local rootless machines fail fast by design). Run one repeat of the full core profile to smoke stability.
+Run: `DEV_REGISTRY=registry.drycc.dev PROFILE=core bash _tests/imagebuilder-e2e.sh` — all six core scenarios PASS (on a rootful runner; local rootless machines fail fast by design). Run one repeat of the full core profile to smoke stability.
 
 - [ ] **Step 3: Commit**
 
@@ -317,7 +317,7 @@ git commit -m "test(e2e): add remaining core scenarios incl. chart-config"
 
 **Interfaces:**
 - Consumes: Task 7 harness, inner real podman socket path via build's own `DOCKER_HOST` derivation.
-- Produces: `EXTENDED_SCENARIOS=(buildpack-build buildpack-clear-cache)`; `make_builder <REG_HOST>` — builds a minimal CNB builder into the inner podman: stack run/build images `FROM $REG_HOST/library/busybox` plus `/cnb` layout and `CNB_STACK_ID` env; `builder.toml` referencing the no-op buildpack (uri `../cnb`-style local path) and the stack images; `pack builder create` with the local pack binary run **on the host**... note: host may lack pack — run `pack` via a container (`podman run --rm -v ...:... registry.drycc.cc/drycc/base:trixie`? no — pack comes from the imagebuilder image itself: `podman run --rm --network host -v <ctx>:/ctx --entrypoint pack $IMAGE builder create ...` — pack is installed in the prod image) — prefer this self-hosted form so no pack is needed on the host/agent.
+- Produces: `EXTENDED_SCENARIOS=(buildpack-build buildpack-clear-cache)`; `make_builder <REG_HOST>` — builds a minimal CNB builder into the inner podman: stack run/build images `FROM $REG_HOST/library/busybox` plus `/cnb` layout and `CNB_STACK_ID` env; `builder.toml` referencing the no-op buildpack (uri `../cnb`-style local path) and the stack images; `pack builder create` with the local pack binary run **on the host**... note: host may lack pack — run `pack` via a container (`podman run --rm -v ...:... registry.drycc.dev/drycc/base:trixie`? no — pack comes from the imagebuilder image itself: `podman run --rm --network host -v <ctx>:/ctx --entrypoint pack $IMAGE builder create ...` — pack is installed in the prod image) — prefer this self-hosted form so no pack is needed on the host/agent.
 
 - [ ] **Step 1: Implement `make_builder` and the scenarios**
 
